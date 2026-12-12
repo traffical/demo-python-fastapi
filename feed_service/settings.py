@@ -8,8 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
+from feed_service.forwarding import DEFAULT_ANONYMOUS_UNIT_FIELDS
+
 AssignmentDelivery = Literal["server", "response"]
-IdentityField = Literal["userId", "anonymousId"]
 
 OFFLINE_PLACEHOLDER = "offline"
 
@@ -47,7 +48,7 @@ class Settings:
     assignment_delivery: AssignmentDelivery = "server"
     collector_url: str = ""
     collector_write_key: str = ""
-    collector_identity_field: IdentityField = "userId"
+    collector_anonymous_unit_fields: frozenset[str] = DEFAULT_ANONYMOUS_UNIT_FIELDS
     collector_timeout_seconds: float = 2.0
     collector_max_attempts: int = 3
     collector_backoff_seconds: float = 0.2
@@ -59,8 +60,6 @@ class Settings:
     def __post_init__(self) -> None:
         if self.assignment_delivery not in ("server", "response"):
             raise SettingsError('ASSIGNMENT_DELIVERY must be "server" or "response"')
-        if self.collector_identity_field not in ("userId", "anonymousId"):
-            raise SettingsError('COLLECTOR_IDENTITY_FIELD must be "userId" or "anonymousId"')
         if self.assignment_delivery == "server" and not self.collector_url:
             raise SettingsError("COLLECTOR_URL is required when ASSIGNMENT_DELIVERY is server")
         if self.collector_max_attempts < 1:
@@ -90,8 +89,8 @@ class Settings:
             ),
             collector_url=env.get("COLLECTOR_URL", ""),
             collector_write_key=env.get("COLLECTOR_WRITE_KEY", ""),
-            collector_identity_field=cast(
-                IdentityField, env.get("COLLECTOR_IDENTITY_FIELD", "") or "userId"
+            collector_anonymous_unit_fields=_names(
+                env, "COLLECTOR_ANONYMOUS_UNIT_FIELDS", DEFAULT_ANONYMOUS_UNIT_FIELDS
             ),
             collector_timeout_seconds=_float(env, "COLLECTOR_TIMEOUT_SECONDS", 2.0),
             collector_max_attempts=_int(env, "COLLECTOR_MAX_ATTEMPTS", 3),
@@ -129,6 +128,12 @@ def _required(env: Mapping[str, str], name: str, fallback: str | None) -> str:
 def _path(env: Mapping[str, str], name: str) -> Path | None:
     value = env.get(name, "")
     return Path(value) if value else None
+
+
+def _names(env: Mapping[str, str], name: str, default: frozenset[str]) -> frozenset[str]:
+    """A comma-separated list of names; the default when unset or empty."""
+    names = frozenset(part.strip() for part in env.get(name, "").split(",") if part.strip())
+    return names or default
 
 
 def _float(env: Mapping[str, str], name: str, default: float) -> float:

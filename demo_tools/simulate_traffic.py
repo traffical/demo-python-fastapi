@@ -52,7 +52,8 @@ def main() -> None:
                 body = response.json()
                 rankings[body["ranking"]] = rankings.get(body["ranking"], 0) + 1
                 for row in body.get("assignments") or []:
-                    # The response carries a row on every request. The caller
+                    # The response carries a row on every request, and each
+                    # request is a new decision with a new id. The caller
                     # decides how often to report one.
                     key = (row["unit_key"], row["policy_id"], row["allocation_name"])
                     if key not in reported:

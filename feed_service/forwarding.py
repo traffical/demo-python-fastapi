@@ -8,16 +8,22 @@ module runs on a request.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from traffical import AssignmentLogEntry
 
-from feed_service.settings import IdentityField
+IdentityField = Literal["userId", "anonymousId"]
 
 EVENT_NAME = "Experiment Assignment"
+
+# Context field names whose values identify a device or a session, not a
+# known user. A unit key read from one of them is sent as ``anonymousId``.
+DEFAULT_ANONYMOUS_UNIT_FIELDS: frozenset[str] = frozenset(
+    {"anonymousId", "anonymous_id", "deviceId", "device_id", "sessionId", "session_id"}
+)
 
 # Worth another attempt: the collector may accept the same batch later.
 RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504})
@@ -27,21 +33,43 @@ class CollectorError(Exception):
     """The collector did not accept a batch."""
 
 
-def track_envelope(row: Mapping[str, Any], identity_field: IdentityField) -> dict[str, Any]:
+def identity_field(
+    unit_key_field: str | None,
+    anonymous_unit_fields: Collection[str] = DEFAULT_ANONYMOUS_UNIT_FIELDS,
+) -> IdentityField:
+    """Whether a unit key goes out as ``userId`` or as ``anonymousId``.
+
+    ``unit_key_field`` is ``AssignmentLogEntry.unit_key_field``, the name of
+    the context field the unit key was read from. The rule:
+
+    - a field listed in ``anonymous_unit_fields`` is an anonymous id
+    - any other field name is a user id
+    - ``None`` is an anonymous id. The SDK does not know the field in server
+      evaluation mode, and an id of unknown kind should not be attached to a
+      user profile.
+    """
+    if unit_key_field is None or unit_key_field in anonymous_unit_fields:
+        return "anonymousId"
+    return "userId"
+
+
+def track_envelope(row: Mapping[str, Any], identity: IdentityField) -> dict[str, Any]:
     """One assignment row as a Segment-compatible ``track`` call.
 
     ``row`` is ``AssignmentLogEntry.to_row()``. Its ``assignment_id`` becomes
-    the ``messageId``, so a collector that deduplicates on ``messageId``
-    accepts a retried batch without counting its rows twice. The unit key is
-    sent as ``userId`` or ``anonymousId``, depending on what the service uses
-    as its unit.
+    the ``messageId``. The SDK derives that id from the decision, the layer,
+    the policy and the row type, so a collector that deduplicates on
+    ``messageId`` counts a row once, whether it arrives in a retried batch,
+    from this forwarder or from a caller that reports the same decision.
+    ``identity`` says whether the unit key is sent as ``userId`` or as
+    ``anonymousId``, see ``identity_field``.
     """
     return {
         "type": "track",
         "event": EVENT_NAME,
         "messageId": row["assignment_id"],
         "timestamp": row["timestamp"],
-        identity_field: row["unit_key"],
+        identity: row["unit_key"],
         "properties": dict(row),
     }
 
@@ -66,7 +94,7 @@ class CollectorForwarder:
         url: str,
         write_key: str,
         *,
-        identity_field: IdentityField = "userId",
+        anonymous_unit_fields: Collection[str] = DEFAULT_ANONYMOUS_UNIT_FIELDS,
         timeout_seconds: float = 2.0,
         max_attempts: int = 3,
         backoff_seconds: float = 0.2,
@@ -74,7 +102,7 @@ class CollectorForwarder:
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._url = url
-        self._identity_field = identity_field
+        self._anonymous_unit_fields = frozenset(anonymous_unit_fields)
         self._max_attempts = max_attempts
         self._backoff_seconds = backoff_seconds
         self._sleep = sleep
@@ -86,7 +114,7 @@ class CollectorForwarder:
 
     def __call__(self, entries: list[AssignmentLogEntry]) -> None:
         payload = {
-            "batch": [track_envelope(entry.to_row(), self._identity_field) for entry in entries],
+            "batch": [self._envelope(entry) for entry in entries],
             "sentAt": _utc_now_iso(),
         }
         for attempt in range(1, self._max_attempts + 1):
@@ -99,6 +127,10 @@ class CollectorForwarder:
 
     def close(self) -> None:
         self._client.close()
+
+    def _envelope(self, entry: AssignmentLogEntry) -> dict[str, Any]:
+        identity = identity_field(entry.unit_key_field, self._anonymous_unit_fields)
+        return track_envelope(entry.to_row(), identity)
 
     def _post(self, payload: dict[str, Any]) -> tuple[CollectorError | None, bool]:
         """One attempt: the error it ended with (None on success) and whether to retry."""

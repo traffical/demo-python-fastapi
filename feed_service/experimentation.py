@@ -81,7 +81,7 @@ def build_experimentation(settings: Settings) -> Experimentation:
         forwarder = CollectorForwarder(
             settings.collector_url,
             settings.collector_write_key,
-            identity_field=settings.collector_identity_field,
+            anonymous_unit_fields=settings.collector_anonymous_unit_fields,
             timeout_seconds=settings.collector_timeout_seconds,
             max_attempts=settings.collector_max_attempts,
             backoff_seconds=settings.collector_backoff_seconds,
@@ -108,13 +108,14 @@ def build_experimentation(settings: Settings) -> Experimentation:
             # The last fetched bundle, kept on a volume that outlives the
             # container. A process that starts while the config endpoint is
             # unreachable resolves against it instead of serving defaults.
+            # The SDK ignores it when a bundle file is the source.
             config_cache_path=settings.config_cache_path,
             # Assignment data leaves through the service's own pipeline only.
             disable_cloud_events=True,
             assignment_logger=sink,
-            # About the number of distinct users one process serves per hour.
-            # A full cache evicts its oldest entry and that user's next
-            # request is logged again.
+            # Distinct users one process serves per hour, times the policies
+            # a user matches, times two for decision and exposure rows. A
+            # full cache evicts its oldest entry and that row is logged again.
             dedup_max_entries=settings.dedup_max_entries,
             close_timeout_seconds=settings.close_timeout_seconds,
             on_error=log_contained_error,

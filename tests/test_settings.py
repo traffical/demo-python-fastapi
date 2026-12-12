@@ -19,6 +19,8 @@ def test_offline_run_needs_only_a_bundle_file_and_a_collector() -> None:
     assert settings.env == "production"
     assert settings.assignment_delivery == "server"
     assert settings.readyz_requires_bundle is True
+    assert "deviceId" in settings.collector_anonymous_unit_fields
+    assert "userId" not in settings.collector_anonymous_unit_fields
 
 
 def test_credentials_are_required_without_a_bundle_file() -> None:
@@ -51,7 +53,7 @@ def test_production_values_are_read_from_the_environment() -> None:
             "TRAFFICAL_DEDUP_MAX_ENTRIES": "500000",
             "TRAFFICAL_CLOSE_TIMEOUT_SECONDS": "3",
             "READYZ_REQUIRES_BUNDLE": "false",
-            "COLLECTOR_IDENTITY_FIELD": "anonymousId",
+            "COLLECTOR_ANONYMOUS_UNIT_FIELDS": "visitorId, deviceId",
             **COLLECTOR,
         }
     )
@@ -62,7 +64,7 @@ def test_production_values_are_read_from_the_environment() -> None:
     assert settings.dedup_max_entries == 500_000
     assert settings.close_timeout_seconds == 3.0
     assert settings.readyz_requires_bundle is False
-    assert settings.collector_identity_field == "anonymousId"
+    assert settings.collector_anonymous_unit_fields == {"visitorId", "deviceId"}
 
 
 def test_the_default_shutdown_budget_is_known() -> None:
@@ -76,7 +78,6 @@ def test_the_default_shutdown_budget_is_known() -> None:
     ("name", "value", "message"),
     [
         ("ASSIGNMENT_DELIVERY", "both", "ASSIGNMENT_DELIVERY must be"),
-        ("COLLECTOR_IDENTITY_FIELD", "email", "COLLECTOR_IDENTITY_FIELD must be"),
         ("TRAFFICAL_DEDUP_MAX_ENTRIES", "many", "must be an integer"),
         ("TRAFFICAL_READY_TIMEOUT_SECONDS", "soon", "must be a number"),
         ("READYZ_REQUIRES_BUNDLE", "maybe", "must be true or false"),

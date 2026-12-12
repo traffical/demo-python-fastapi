@@ -10,12 +10,19 @@ import httpx
 import pytest
 from traffical import AssignmentLogEntry
 
-from feed_service.forwarding import CollectorError, CollectorForwarder, track_envelope
+from feed_service.forwarding import (
+    CollectorError,
+    CollectorForwarder,
+    identity_field,
+    track_envelope,
+)
 
 URL = "http://collector.test/v1/batch"
 
 
-def entry(unit_key: str = "user-1", entry_id: str = "asg_1") -> AssignmentLogEntry:
+def entry(
+    unit_key: str = "user-1", entry_id: str = "asg_1", unit_key_field: str | None = "userId"
+) -> AssignmentLogEntry:
     return AssignmentLogEntry(
         unit_key=unit_key,
         policy_id="policy_feed_ranking",
@@ -29,6 +36,7 @@ def entry(unit_key: str = "user-1", entry_id: str = "asg_1") -> AssignmentLogEnt
         policy_key="feed-ranking",
         allocation_key="control",
         id=entry_id,
+        unit_key_field=unit_key_field,
     )
 
 
@@ -68,6 +76,47 @@ def test_envelope_maps_the_row_onto_a_track_call() -> None:
         "properties": row,
     }
     assert track_envelope(row, "anonymousId")["anonymousId"] == "user-1"
+
+
+@pytest.mark.parametrize(
+    ("unit_key_field", "expected"),
+    [
+        ("userId", "userId"),
+        ("accountId", "userId"),
+        ("anonymousId", "anonymousId"),
+        ("deviceId", "anonymousId"),
+        ("session_id", "anonymousId"),
+        (None, "anonymousId"),
+    ],
+)
+def test_identity_follows_the_field_the_unit_key_was_read_from(
+    unit_key_field: str | None, expected: str
+) -> None:
+    assert identity_field(unit_key_field) == expected
+
+
+def test_the_anonymous_field_names_can_be_replaced() -> None:
+    assert identity_field("visitorId", {"visitorId"}) == "anonymousId"
+    assert identity_field("deviceId", {"visitorId"}) == "userId"
+
+
+def test_each_row_in_a_batch_gets_its_own_identity_field() -> None:
+    collector = ScriptedCollector()
+
+    collector.forwarder()(
+        [
+            entry("user-1", "asg_1", "userId"),
+            entry("device-9", "asg_2", "deviceId"),
+            entry("unknown-3", "asg_3", None),
+        ]
+    )
+
+    batch = json.loads(collector.requests[0].content)["batch"]
+    assert batch[0]["userId"] == "user-1" and "anonymousId" not in batch[0]
+    assert batch[1]["anonymousId"] == "device-9" and "userId" not in batch[1]
+    assert batch[2]["anonymousId"] == "unknown-3" and "userId" not in batch[2]
+    # The field name is not a column of the row.
+    assert all("unit_key_field" not in message["properties"] for message in batch)
 
 
 def test_one_request_per_batch_with_the_write_key_as_basic_auth_user() -> None:

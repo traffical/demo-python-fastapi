@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import socket
 
+from traffical import AssignmentType
+
 from demo_tools.fake_collector import FakeCollector
+from feed_service.app import FEED_DEFAULTS
+from feed_service.experimentation import build_experimentation
 from feed_service.forwarding import EVENT_NAME
 from tests.conftest import SettingsFactory, running_service, wait_until
 
@@ -26,6 +30,24 @@ def test_rows_reach_the_collector_in_batches(
     assert len(batches) >= 5
     assert all(1 <= len(batch) <= 10 for batch in batches)
     assert sum(len(batch) for batch in batches) == 2 * users
+
+
+def test_full_batches_reach_the_collector_under_load(
+    make_settings: SettingsFactory, collector: FakeCollector
+) -> None:
+    users = 1000
+    # A long flush interval: while the service runs, only full batches go out.
+    settings = make_settings(sink_batch_size=100, sink_flush_interval_seconds=60.0)
+
+    with running_service(settings) as service:
+        for i in range(users):
+            service.get("/feed", params={"user_id": f"user-{i}"})
+        assert wait_until(lambda: len(collector.messages) == 2 * users)
+        batches = collector.batches
+
+    # 2,000 rows at a batch size of 100: 20 requests, each one full.
+    assert [len(batch) for batch in batches] == [100] * 20
+    assert collector.request_count == 20
 
 
 def test_rows_are_segment_compatible_track_calls(
@@ -54,10 +76,12 @@ def test_rows_are_segment_compatible_track_calls(
     assert "assignments" not in body
 
 
-def test_the_unit_key_can_be_sent_as_anonymous_id(
+def test_a_unit_key_from_an_anonymous_field_is_sent_as_anonymous_id(
     make_settings: SettingsFactory, collector: FakeCollector
 ) -> None:
-    settings = make_settings(collector_identity_field="anonymousId")
+    # The bundle buckets on the context field "userId". Declaring that field
+    # anonymous is what a service does whose "userId" holds device ids.
+    settings = make_settings(collector_anonymous_unit_fields=frozenset({"userId"}))
 
     with running_service(settings) as service:
         service.get("/feed", params={"user_id": "device-abc"})
@@ -133,6 +157,34 @@ def test_shutdown_delivers_queued_rows(
     assert len(collector.batches) == 1
 
 
+def test_a_row_has_the_same_id_on_both_delivery_paths(
+    make_settings: SettingsFactory, collector: FakeCollector
+) -> None:
+    """A receiver can deduplicate on messageId, whichever way a row reached it."""
+    row_types: tuple[AssignmentType, ...] = ("decision", "exposure")
+    experimentation = build_experimentation(make_settings())
+    client = experimentation.client
+    try:
+        assert client.wait_for_ready(2.0)
+        decision = client.decide({"userId": "user-7"}, FEED_DEFAULTS)
+        client.track_exposure(decision)
+        # What the response path would return for the same decision, asked twice.
+        in_response = {
+            (entry.type, entry.id)
+            for _ in range(2)
+            for row_type in row_types
+            for entry in client.assignment_entries(decision, row_type)
+        }
+    finally:
+        experimentation.close()
+
+    forwarded = {
+        (message["properties"]["type"], message["messageId"]) for message in collector.messages
+    }
+    assert len(forwarded) == 2
+    assert forwarded == in_response
+
+
 def test_response_mode_returns_the_rows_and_sends_nothing(
     make_settings: SettingsFactory, collector: FakeCollector
 ) -> None:
@@ -151,8 +203,8 @@ def test_response_mode_returns_the_rows_and_sends_nothing(
         expected_allocation = "control" if body["ranking"] == "recency" else "popularity"
         assert row["allocation_key"] == expected_allocation
         assert row["decision_id"] == body["decision_id"]
-    # No deduplication here: the caller gets a row on every request, each
-    # with its own id.
+    # No deduplication here: the caller gets a row on every request. Each
+    # request is a new decision, so its row has a new id.
     assert first["assignments"][0]["assignment_id"] != second["assignments"][0]["assignment_id"]
     assert "assignment_sink" not in health
     assert collector.request_count == 0

@@ -177,7 +177,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
     { name = "gunicorn", specifier = ">=22" },
     { name = "httpx", specifier = ">=0.27" },
-    { name = "traffical", specifier = ">=0.4.0" },
+    { name = "traffical", specifier = ">=0.4.1" },
     { name = "uvicorn", specifier = ">=0.30" },
     { name = "uvicorn-worker", specifier = ">=0.3" },
 ]
@@ -966,14 +966,14 @@ wheels = [
 
 [[package]]
 name = "traffical"
-version = "0.4.0"
+version = "0.4.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/27/d1/0d82afb87d0f55ef53fccc8ee42150cac2379dfcc7ed3e61d7fd6a482ce7/traffical-0.4.0.tar.gz", hash = "sha256:2d983cd2652bf9c17a29f723ceecb4dc705ae6a24313ac0d2a5450d45bc4d4f8", size = 178884, upload-time = "2026-12-12T10:43:55.915Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/58/8e/6d95949e3c3f8c749ed02eb17d97eac825981822db62449080815e0918ce/traffical-0.4.1.tar.gz", hash = "sha256:fd214f3441dda4d7d0fb4950c8edd3d42fc5656bcda787f266796c4e1bc52ee7", size = 181719, upload-time = "2026-12-12T11:17:44.548Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/31/b5/1255d2a965be3b16e280041fafe479d5485e571a61fc08c5339df01b9ce7/traffical-0.4.0-py3-none-any.whl", hash = "sha256:5c7690d30d26b998e0d5ddcd631055e4609de3995c35f25f4bd7bf4bef3e003a", size = 80511, upload-time = "2026-12-12T10:43:54.995Z" },
+    { url = "https://files.pythonhosted.org/packages/05/a3/2418c1ee5fc290dec01df2c6f2998a8e3a9b7d2ce9119decf36ced2b7e80/traffical-0.4.1-py3-none-any.whl", hash = "sha256:ffe9ba0a8368956119fc058a65413f2e2e88d207ae67e4ab2bb3c0b0a07e956c", size = 82347, upload-time = "2026-12-12T11:17:43.711Z" },
 ]
 
 [[package]]
