@@ -1,0 +1,64 @@
+{
+  "version": "2026-01-01T00:00:00.000Z",
+  "orgId": "org_demo",
+  "projectId": "proj_demo",
+  "env": "production",
+  "hashing": {
+    "unitKey": "userId",
+    "bucketCount": 1000
+  },
+  "parameters": [
+    {
+      "key": "feed.ranking",
+      "type": "string",
+      "default": "recency",
+      "layerId": "layer_feed_ranking",
+      "namespace": "feed"
+    },
+    {
+      "key": "feed.page_size",
+      "type": "number",
+      "default": 10,
+      "layerId": "layer_feed_layout",
+      "namespace": "feed"
+    }
+  ],
+  "layers": [
+    {
+      "id": "layer_feed_ranking",
+      "policies": [
+        {
+          "id": "policy_feed_ranking_aa",
+          "key": "feed-ranking-aa",
+          "state": "running",
+          "kind": "static",
+          "allocations": [
+            {
+              "id": "alloc_feed_ranking_aa_a",
+              "name": "a",
+              "key": "a",
+              "bucketRange": [0, 499],
+              "overrides": {
+                "feed.ranking": "recency"
+              }
+            },
+            {
+              "id": "alloc_feed_ranking_aa_b",
+              "name": "b",
+              "key": "b",
+              "bucketRange": [500, 999],
+              "overrides": {
+                "feed.ranking": "recency"
+              }
+            }
+          ],
+          "conditions": []
+        }
+      ]
+    },
+    {
+      "id": "layer_feed_layout",
+      "policies": []
+    }
+  ]
+}

@@ -1,0 +1,158 @@
+"""How assignment rows leave the service: forwarded by the server, or in the response."""
+
+from __future__ import annotations
+
+import socket
+
+from demo_tools.fake_collector import FakeCollector
+from feed_service.forwarding import EVENT_NAME
+from tests.conftest import SettingsFactory, running_service, wait_until
+
+
+def test_rows_reach_the_collector_in_batches(
+    make_settings: SettingsFactory, collector: FakeCollector
+) -> None:
+    users = 25
+    settings = make_settings(sink_batch_size=10)
+
+    with running_service(settings) as service:
+        for i in range(users):
+            assert service.get("/feed", params={"user_id": f"user-{i}"}).status_code == 200
+        # A decision row and an exposure row per user, delivered while the
+        # service is still running.
+        assert wait_until(lambda: len(collector.messages) == 2 * users)
+
+    batches = collector.batches
+    assert len(batches) >= 5
+    assert all(1 <= len(batch) <= 10 for batch in batches)
+    assert sum(len(batch) for batch in batches) == 2 * users
+
+
+def test_rows_are_segment_compatible_track_calls(
+    make_settings: SettingsFactory, collector: FakeCollector
+) -> None:
+    with running_service(make_settings()) as service:
+        body = service.get("/feed", params={"user_id": "user-7"}).json()
+
+    messages = collector.messages
+    assert [message["properties"]["type"] for message in messages] == ["decision", "exposure"]
+    for message in messages:
+        properties = message["properties"]
+        assert message["type"] == "track"
+        assert message["event"] == EVENT_NAME
+        assert message["userId"] == "user-7"
+        assert "anonymousId" not in message
+        assert message["messageId"] == properties["assignment_id"]
+        assert message["timestamp"] == properties["timestamp"]
+        assert properties["unit_key"] == "user-7"
+        assert properties["policy_key"] == "feed-ranking"
+        assert properties["allocation_key"] in ("control", "popularity")
+        assert properties["decision_id"] == body["decision_id"]
+        assert properties["config_version"] == "2026-01-01T00:00:00.000Z"
+    assert len({message["messageId"] for message in messages}) == 2
+    # In server delivery mode the response carries no rows.
+    assert "assignments" not in body
+
+
+def test_the_unit_key_can_be_sent_as_anonymous_id(
+    make_settings: SettingsFactory, collector: FakeCollector
+) -> None:
+    settings = make_settings(collector_identity_field="anonymousId")
+
+    with running_service(settings) as service:
+        service.get("/feed", params={"user_id": "device-abc"})
+
+    assert [message["anonymousId"] for message in collector.messages] == ["device-abc"] * 2
+    assert all("userId" not in message for message in collector.messages)
+
+
+def test_repeat_requests_send_one_row_per_unit_policy_and_type(
+    make_settings: SettingsFactory, collector: FakeCollector
+) -> None:
+    with running_service(make_settings()) as service:
+        for _ in range(10):
+            service.get("/feed", params={"user_id": "user-1"})
+
+    assert sorted(m["properties"]["type"] for m in collector.messages) == ["decision", "exposure"]
+    assert collector.summary()["repeated_rows"] == 0
+
+
+def test_a_failing_collector_never_fails_a_request(
+    make_settings: SettingsFactory, collector: FakeCollector
+) -> None:
+    collector.fail_status = 503
+    settings = make_settings(sink_batch_size=5, collector_max_attempts=2)
+
+    with running_service(settings) as service:
+        responses = [service.get("/feed", params={"user_id": f"user-{i}"}) for i in range(20)]
+        assert all(response.status_code == 200 for response in responses)
+        assert all(response.json()["reason"] == "resolved" for response in responses)
+
+        # The rows were lost, and the service says so.
+        assert wait_until(lambda: service.get("/healthz").json()["assignment_sink"]["failed"] == 40)
+        health = service.get("/healthz")
+        assert health.status_code == 200
+        assert health.json()["assignment_sink"]["delivered"] == 0
+        assert service.get("/readyz").status_code == 200
+
+    assert collector.messages == []
+    # Each batch was tried twice before it was given up.
+    assert collector.request_count >= 2
+
+
+def test_an_unreachable_collector_never_fails_a_request(make_settings: SettingsFactory) -> None:
+    with socket.socket() as placeholder:
+        placeholder.bind(("127.0.0.1", 0))
+        closed_port = placeholder.getsockname()[1]
+    settings = make_settings(
+        collector_url=f"http://127.0.0.1:{closed_port}/v1/batch", collector_max_attempts=1
+    )
+
+    with running_service(settings) as service:
+        responses = [service.get("/feed", params={"user_id": f"user-{i}"}) for i in range(10)]
+        assert all(response.status_code == 200 for response in responses)
+        assert wait_until(lambda: service.get("/healthz").json()["assignment_sink"]["failed"] == 20)
+
+
+def test_shutdown_delivers_queued_rows(
+    make_settings: SettingsFactory, collector: FakeCollector
+) -> None:
+    users = 30
+    # Nothing is sent while the service runs: the batch never fills and the
+    # flush interval is a minute.
+    settings = make_settings(sink_batch_size=1000, sink_flush_interval_seconds=60.0)
+
+    with running_service(settings) as service:
+        for i in range(users):
+            service.get("/feed", params={"user_id": f"user-{i}"})
+        assert service.get("/healthz").json()["assignment_sink"]["queue_size"] == 2 * users
+        assert collector.messages == []
+
+    # Leaving the block ran the lifespan shutdown.
+    assert len(collector.messages) == 2 * users
+    assert len(collector.batches) == 1
+
+
+def test_response_mode_returns_the_rows_and_sends_nothing(
+    make_settings: SettingsFactory, collector: FakeCollector
+) -> None:
+    settings = make_settings(assignment_delivery="response", collector_url="")
+
+    with running_service(settings) as service:
+        first = service.get("/feed", params={"user_id": "user-7"}).json()
+        second = service.get("/feed", params={"user_id": "user-7"}).json()
+        health = service.get("/healthz").json()
+
+    for body in (first, second):
+        (row,) = body["assignments"]
+        assert row["unit_key"] == "user-7"
+        assert row["type"] == "decision"
+        assert row["policy_key"] == "feed-ranking"
+        expected_allocation = "control" if body["ranking"] == "recency" else "popularity"
+        assert row["allocation_key"] == expected_allocation
+        assert row["decision_id"] == body["decision_id"]
+    # No deduplication here: the caller gets a row on every request, each
+    # with its own id.
+    assert first["assignments"][0]["assignment_id"] != second["assignments"][0]["assignment_id"]
+    assert "assignment_sink" not in health
+    assert collector.request_count == 0
