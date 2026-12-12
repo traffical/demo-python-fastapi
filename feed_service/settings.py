@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
-from feed_service.forwarding import DEFAULT_ANONYMOUS_UNIT_FIELDS
+from feed_service.assignment_rows import DEFAULT_ANONYMOUS_UNIT_FIELDS
 
 AssignmentDelivery = Literal["server", "response"]
 

@@ -2,6 +2,10 @@
 
     python -m demo_tools.simulate_traffic --users 2000
 
+Every user asks from one of three platforms, so a policy that only applies
+to one platform has traffic to work with. The script prints how many
+requests were answered with each set of parameter values.
+
 When the service runs in response delivery mode, every answer carries the
 assignment rows of that request. Pass ``--report-to`` to play the caller that
 reports them: the rows are wrapped in the same Segment-compatible envelope
@@ -15,9 +19,10 @@ from typing import Any
 
 import httpx
 
-from feed_service.forwarding import track_envelope
+from feed_service.assignment_rows import track_envelope
 
 REPORT_BATCH_SIZE = 100
+PLATFORMS = ("ios", "android", "web")
 
 
 def main() -> None:
@@ -29,7 +34,7 @@ def main() -> None:
     parser.add_argument("--write-key", default="demo-write-key")
     args = parser.parse_args()
 
-    rankings: dict[str, int] = {}
+    served: dict[str, int] = {}
     reported: set[tuple[str, str, str]] = set()
     pending: list[dict[str, Any]] = []
 
@@ -47,27 +52,39 @@ def main() -> None:
 
         for _ in range(args.repeat):
             for index in range(args.users):
-                response = http.get(f"{args.base_url}/feed", params={"user_id": f"user-{index}"})
+                response = http.get(
+                    f"{args.base_url}/feed",
+                    params={"user_id": f"user-{index}", "platform": PLATFORMS[index % 3]},
+                )
                 response.raise_for_status()
                 body = response.json()
-                rankings[body["ranking"]] = rankings.get(body["ranking"], 0) + 1
+                values = _describe(body["parameters"])
+                served[values] = served.get(values, 0) + 1
                 for row in body.get("assignments") or []:
                     # The response carries a row on every request, and each
                     # request is a new decision with a new id. The caller
                     # decides how often to report one.
-                    key = (row["unit_key"], row["policy_id"], row["allocation_name"])
+                    key = (row["unit_key"], row["policy_key"], row["allocation_key"])
                     if key not in reported:
                         reported.add(key)
-                        pending.append(track_envelope(row, "userId"))
+                        pending.append(track_envelope(row))
                 report()
         report(force=True)
 
-    total = sum(rankings.values())
+    total = sum(served.values())
     print(f"{total} requests")
-    for ranking, count in sorted(rankings.items()):
-        print(f"  ranking={ranking}: {count} ({count / total:.1%})")
+    for values, count in sorted(served.items()):
+        print(f"  {values}: {count} ({count / total:.1%})")
     if args.report_to is not None:
         print(f"reported {len(reported)} assignment rows to {args.report_to}")
+
+
+def _describe(parameters: dict[str, Any]) -> str:
+    return (
+        f"recency_weight={parameters['recency_weight']:g} "
+        f"popularity_weight={parameters['popularity_weight']:g} "
+        f"page_size={parameters['page_size']}"
+    )
 
 
 if __name__ == "__main__":

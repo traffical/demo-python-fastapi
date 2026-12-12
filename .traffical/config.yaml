@@ -1,0 +1,44 @@
+# Traffical config-as-code for the feed service.
+#
+# The parameters defined here are synced with `traffical push`. Their keys,
+# defaults and ranges match feed_service/parameters.py, and
+# tests/test_parameters.py fails when the two files disagree.
+# Layers and policies (the tests and rollouts) are set up in the dashboard.
+# Learn more: https://docs.traffical.io/tools/config-file
+
+version: "1.0"
+
+parameters: {}
+
+namespaces:
+  feed:
+    description: What the feed returns and in which order.
+    parameters:
+      ranking.recency_weight:
+        type: number
+        default: 1
+        description: Weight of an item's recency in its ranking score.
+        constraints:
+          min: 0
+          max: 1
+      ranking.popularity_weight:
+        type: number
+        default: 0
+        description: Weight of an item's popularity in its ranking score.
+        constraints:
+          min: 0
+          max: 1
+      ranking.recency_half_life_hours:
+        type: number
+        default: 24
+        description: Hours after which an item's recency score has halved.
+        constraints:
+          min: 1
+          max: 168
+      page_size:
+        type: number
+        default: 10
+        description: Number of items in one feed response.
+        constraints:
+          min: 1
+          max: 50

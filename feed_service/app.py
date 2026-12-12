@@ -16,35 +16,25 @@ after it was forked.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
-import math
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
-from fastapi import FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from traffical import ParameterValue
+from traffical import TrafficalClient
 
-from feed_service.experimentation import Experimentation, build_experimentation
-from feed_service.ranking import (
-    DEFAULT_PAGE_SIZE,
-    DEFAULT_RANKING,
-    MAX_PAGE_SIZE,
-    RANKERS,
-    rank,
-)
+from feed_service.assignment_rows import assignment_row
+from feed_service.forwarding import AssignmentPipeline
+from feed_service.parameters import FEED_DEFAULTS, FeedParams
+from feed_service.ranking import CATALOGUE, rank
 from feed_service.settings import Settings
+from feed_service.traffical_client import build_traffical_client, log_contained_error
 
 logger = logging.getLogger("feed_service")
-
-# The values the feed uses when Traffical has nothing to say: no bundle yet,
-# no matching policy, or a contained error. They are the control experience.
-FEED_DEFAULTS: dict[str, ParameterValue] = {
-    "feed.ranking": DEFAULT_RANKING,
-    "feed.page_size": DEFAULT_PAGE_SIZE,
-}
 
 
 class FeedItem(BaseModel):
@@ -54,14 +44,36 @@ class FeedItem(BaseModel):
     likes: int
 
 
+class FeedParameters(BaseModel):
+    """The parameter values this response was built with."""
+
+    recency_weight: float
+    popularity_weight: float
+    recency_half_life_hours: float
+    page_size: int
+
+
 class FeedResponse(BaseModel):
     user_id: str
-    ranking: str
+    parameters: FeedParameters
     items: list[FeedItem]
     decision_id: str
     reason: str | None
     # Only in response delivery mode: the rows the caller reports.
     assignments: list[dict[str, Any]] | None = None
+
+
+def get_traffical(request: Request) -> TrafficalClient:
+    """The process's Traffical client, for handlers to depend on."""
+    return cast(TrafficalClient, request.app.state.traffical)
+
+
+def get_settings(request: Request) -> Settings:
+    return cast(Settings, request.app.state.settings)
+
+
+Traffical = Annotated[TrafficalClient, Depends(get_traffical)]
+ServiceSettings = Annotated[Settings, Depends(get_settings)]
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -70,58 +82,76 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         resolved = settings if settings is not None else Settings.from_env()
-        experimentation = build_experimentation(resolved)
+        # Server delivery mode: assignment rows go to a queue in memory, and
+        # a background thread posts them to the collector.
+        pipeline = (
+            AssignmentPipeline.start(resolved, on_error=log_contained_error)
+            if resolved.assignment_delivery == "server"
+            else None
+        )
+        traffical = build_traffical_client(
+            resolved, assignment_logger=pipeline.sink if pipeline is not None else None
+        )
         # Waits for the first bundle, but not forever. Without one the
         # service still starts and serves FEED_DEFAULTS while the SDK keeps
         # fetching in the background.
-        ready = await asyncio.to_thread(
-            experimentation.client.wait_for_ready, resolved.ready_timeout_seconds
-        )
+        ready = await asyncio.to_thread(traffical.wait_for_ready, resolved.ready_timeout_seconds)
         if not ready:
             logger.warning(
                 "No Traffical bundle after %.1f s, serving defaults until one arrives",
                 resolved.ready_timeout_seconds,
             )
-        app.state.experimentation = experimentation
+        app.state.settings = resolved
+        app.state.traffical = traffical
+        app.state.assignment_pipeline = pipeline
         try:
             yield
         finally:
-            # Bounded: see Settings.shutdown_budget_seconds.
-            await asyncio.to_thread(experimentation.close)
+            # The client first, the pipeline second. A closed client adds no
+            # more rows, so the sink's final flush sees the complete queue.
+            # Both calls are bounded, see Settings.shutdown_budget_seconds.
+            await asyncio.to_thread(traffical.close, resolved.close_timeout_seconds)
+            if pipeline is not None:
+                await asyncio.to_thread(pipeline.close, resolved.sink_close_timeout_seconds)
 
     app = FastAPI(title="Feed service", lifespan=lifespan)
 
     @app.get("/feed", response_model=FeedResponse, response_model_exclude_none=True)
     async def feed(
-        request: Request,
+        traffical: Traffical,
+        service_settings: ServiceSettings,
         user_id: str = Query(min_length=1, max_length=256),
         platform: str | None = Query(default=None, max_length=32),
     ) -> FeedResponse:
-        experimentation = _experimentation(request)
-        client = experimentation.client
-
-        # A local lookup against the bundle in memory, well under a
-        # millisecond, so it is fine to call from an async handler.
+        # The context says who is asking. "userId" is the unit key the
+        # project buckets on. Other fields, such as the platform, are there
+        # for policies that only apply to part of the traffic.
         context: dict[str, Any] = {"userId": user_id}
         if platform is not None:
             context["platform"] = platform
-        decision = client.decide(context, FEED_DEFAULTS)
 
-        ranking = _ranking(decision.assignments)
-        items = rank(ranking, _page_size(decision.assignments))
+        # One call for every parameter the feed reads. It is a local lookup
+        # against the bundle in memory, well under a millisecond, so it is
+        # fine to call from an async handler.
+        decision = traffical.decide(context, FEED_DEFAULTS)
+        params = FeedParams.from_decision(decision)
+
+        items = rank(CATALOGUE, params)
 
         # The feed is about to be returned, which is this service's best
         # signal that the user will see it.
-        client.track_exposure(decision)
+        traffical.track_exposure(decision)
 
         assignments: list[dict[str, Any]] | None = None
-        if experimentation.settings.assignment_delivery == "response":
-            assignments = [entry.to_row() for entry in client.assignment_entries(decision)]
+        if service_settings.assignment_delivery == "response":
+            assignments = [
+                assignment_row(entry) for entry in traffical.assignment_entries(decision)
+            ]
 
         return FeedResponse(
             user_id=user_id,
-            ranking=ranking,
-            items=[FeedItem(**vars(item)) for item in items],
+            parameters=FeedParameters(**dataclasses.asdict(params)),
+            items=[FeedItem(**dataclasses.asdict(item)) for item in items],
             decision_id=decision.decision_id,
             reason=decision.metadata.reason,
             assignments=assignments,
@@ -135,52 +165,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         neither fails this probe. The body carries the SDK's diagnostics for
         dashboards and alerts.
         """
-        snapshot = _experimentation(request).health()
+        snapshot = _snapshot(request)
         return {"status": _status(snapshot), **snapshot}
 
     @app.get("/readyz")
-    async def readyz(request: Request) -> JSONResponse:
+    async def readyz(request: Request, service_settings: ServiceSettings) -> JSONResponse:
         """Readiness. 503 until the client holds a bundle, unless configured otherwise."""
-        experimentation = _experimentation(request)
-        snapshot = experimentation.health()
+        snapshot = _snapshot(request)
         has_bundle = bool(snapshot["traffical"]["has_bundle"])
-        ready = has_bundle or not experimentation.settings.readyz_requires_bundle
+        ready = has_bundle or not service_settings.readyz_requires_bundle
         body = {"ready": ready, "status": _status(snapshot), **snapshot}
         return JSONResponse(body, status_code=200 if ready else 503)
 
     @app.post("/internal/refresh-config")
-    async def refresh_config(request: Request) -> dict[str, Any]:
+    async def refresh_config(traffical: Traffical) -> dict[str, Any]:
         """Fetches the bundle now instead of at the next interval.
 
         The fetch runs on the calling thread, so it is moved off the event
         loop. Keep this route off the public network.
         """
-        client = _experimentation(request).client
-        refreshed = await asyncio.to_thread(client.refresh_config)
-        return {"refreshed": refreshed, "config_version": client.get_diagnostics().config_version}
+        refreshed = await asyncio.to_thread(traffical.refresh_config)
+        return {
+            "refreshed": refreshed,
+            "config_version": traffical.get_diagnostics().config_version,
+        }
 
     return app
 
 
-def _experimentation(request: Request) -> Experimentation:
-    return cast(Experimentation, request.app.state.experimentation)
+def _snapshot(request: Request) -> dict[str, Any]:
+    """What ``/healthz`` and ``/readyz`` report.
 
-
-def _ranking(assignments: Mapping[str, ParameterValue]) -> str:
-    """The ranking to use. A value this build does not know falls back to the default.
-
-    Config can be changed without a deploy, so a resolved value is input to
-    validate like any other.
+    The client's counters are monotonic for the lifetime of the process.
+    Alert on how fast they grow, not on their absolute value.
     """
-    value = assignments.get("feed.ranking")
-    return value if isinstance(value, str) and value in RANKERS else DEFAULT_RANKING
-
-
-def _page_size(assignments: Mapping[str, ParameterValue]) -> int:
-    value = assignments.get("feed.page_size")
-    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
-        return DEFAULT_PAGE_SIZE
-    return max(1, min(int(value), MAX_PAGE_SIZE))
+    diagnostics = get_traffical(request).get_diagnostics()
+    snapshot: dict[str, Any] = {"traffical": dataclasses.asdict(diagnostics)}
+    pipeline = cast("AssignmentPipeline | None", request.app.state.assignment_pipeline)
+    if pipeline is not None:
+        snapshot["assignment_sink"] = pipeline.stats()
+    return snapshot
 
 
 def _status(snapshot: Mapping[str, Any]) -> str:

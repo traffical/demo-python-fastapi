@@ -12,9 +12,9 @@ COLLECTOR = {"COLLECTOR_URL": "http://127.0.0.1:8001/v1/batch", "COLLECTOR_WRITE
 
 
 def test_offline_run_needs_only_a_bundle_file_and_a_collector() -> None:
-    settings = Settings.from_env({"TRAFFICAL_BUNDLE_FILE": "bundles/feed_ab.json", **COLLECTOR})
+    settings = Settings.from_env({"TRAFFICAL_BUNDLE_FILE": "bundles/03_ab.json", **COLLECTOR})
 
-    assert settings.bundle_file == Path("bundles/feed_ab.json")
+    assert settings.bundle_file == Path("bundles/03_ab.json")
     assert settings.api_key == settings.project_id == settings.org_id == "offline"
     assert settings.env == "production"
     assert settings.assignment_delivery == "server"
@@ -30,12 +30,12 @@ def test_credentials_are_required_without_a_bundle_file() -> None:
 
 def test_server_delivery_requires_a_collector_url() -> None:
     with pytest.raises(SettingsError, match="COLLECTOR_URL is required"):
-        Settings.from_env({"TRAFFICAL_BUNDLE_FILE": "bundles/feed_ab.json"})
+        Settings.from_env({"TRAFFICAL_BUNDLE_FILE": "bundles/03_ab.json"})
 
 
 def test_response_delivery_needs_no_collector() -> None:
     settings = Settings.from_env(
-        {"TRAFFICAL_BUNDLE_FILE": "bundles/feed_ab.json", "ASSIGNMENT_DELIVERY": "response"}
+        {"TRAFFICAL_BUNDLE_FILE": "bundles/03_ab.json", "ASSIGNMENT_DELIVERY": "response"}
     )
 
     assert settings.assignment_delivery == "response"
@@ -68,7 +68,7 @@ def test_production_values_are_read_from_the_environment() -> None:
 
 
 def test_the_default_shutdown_budget_is_known() -> None:
-    settings = Settings.from_env({"TRAFFICAL_BUNDLE_FILE": "bundles/feed_ab.json", **COLLECTOR})
+    settings = Settings.from_env({"TRAFFICAL_BUNDLE_FILE": "bundles/03_ab.json", **COLLECTOR})
 
     # 5 s client close + 5 s sink close + 3 attempts of (2 s timeout + 0.2 s backoff).
     assert settings.shutdown_budget_seconds == pytest.approx(16.6)
@@ -84,7 +84,7 @@ def test_the_default_shutdown_budget_is_known() -> None:
     ],
 )
 def test_unusable_values_are_refused(name: str, value: str, message: str) -> None:
-    env = {"TRAFFICAL_BUNDLE_FILE": "bundles/feed_ab.json", **COLLECTOR, name: value}
+    env = {"TRAFFICAL_BUNDLE_FILE": "bundles/03_ab.json", **COLLECTOR, name: value}
 
     with pytest.raises(SettingsError, match=message):
         Settings.from_env(env)

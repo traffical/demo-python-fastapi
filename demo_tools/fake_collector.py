@@ -140,7 +140,7 @@ class FakeCollector:
             properties = message.get("properties") or {}
             policy = str(properties.get("policy_key") or properties.get("policy_id"))
             allocation = str(properties.get("allocation_key") or properties.get("allocation_name"))
-            row_type = str(properties.get("type"))
+            row_type = str(properties.get("source_type"))
             unit = str(properties.get("unit_key"))
             rows[(policy, allocation, row_type)] += 1
             units[(policy, allocation, row_type)].add(unit)

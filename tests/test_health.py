@@ -7,8 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from feed_service.experimentation import log_contained_error
-from tests.conftest import AB_BUNDLE, SettingsFactory, running_service, wait_until
+from feed_service.traffical_client import log_contained_error
+from tests.conftest import (
+    AB_BUNDLE,
+    AB_BUNDLE_VERSION,
+    SettingsFactory,
+    running_service,
+    wait_until,
+)
 
 
 def test_health_and_readiness_with_a_bundle(make_settings: SettingsFactory) -> None:
@@ -21,7 +27,7 @@ def test_health_and_readiness_with_a_bundle(make_settings: SettingsFactory) -> N
     body = health.json()
     assert body["status"] == "ok"
     assert body["traffical"]["has_bundle"] is True
-    assert body["traffical"]["config_version"] == "2026-01-01T00:00:00.000Z"
+    assert body["traffical"]["config_version"] == AB_BUNDLE_VERSION
     assert body["traffical"]["consecutive_config_fetch_failures"] == 0
     assert body["traffical"]["resolution_errors"] == 0
     assert body["traffical"]["dropped_assignment_logs"] == 0
@@ -79,7 +85,7 @@ def test_the_service_becomes_ready_when_the_bundle_arrives(
         bundle_file.write_text(AB_BUNDLE.read_text(encoding="utf-8"), encoding="utf-8")
         refreshed = service.post("/internal/refresh-config").json()
 
-        assert refreshed == {"refreshed": True, "config_version": "2026-01-01T00:00:00.000Z"}
+        assert refreshed == {"refreshed": True, "config_version": AB_BUNDLE_VERSION}
         assert service.get("/readyz").status_code == 200
         assert service.get("/feed", params={"user_id": "user-1"}).json()["reason"] == "resolved"
 
