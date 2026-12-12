@@ -13,7 +13,7 @@ The repository shows:
 - a bundle cache on a volume, dedup cache sizing and a Kubernetes manifest
 - a checklist for a first rollout that starts with an A/A policy
 
-It needs Python 3.10 or newer, [uv](https://docs.astral.sh/uv/) and `traffical` 0.4.0 or newer.
+It needs Python 3.10 or newer, [uv](https://docs.astral.sh/uv/) and `traffical` 0.4.1 or newer.
 
 ## Run it offline
 
@@ -248,19 +248,36 @@ Each row becomes one Segment-compatible `track` call. The write key is the basic
 ```
 
 `properties` is `entry.to_row()` unchanged. The example shows six of its columns. `messageId` is
-the row's `assignment_id`, so a collector that deduplicates on `messageId` can receive a retried
-batch without counting it twice. Set `COLLECTOR_IDENTITY_FIELD=anonymousId` if your unit key is a
-device or session id and not a user id.
+the row's `assignment_id`. The SDK derives it from the decision, the layer, the policy and the row
+type, so a collector that deduplicates on `messageId` can receive a retried batch without counting
+it twice.
+
+The forwarder sends the unit key as `userId` or as `anonymousId`. It decides per row from
+`entry.unit_key_field`, the name of the context field the SDK read the unit key from:
+
+| `unit_key_field` | Sent as |
+|---|---|
+| a name listed in `COLLECTOR_ANONYMOUS_UNIT_FIELDS` | `anonymousId` |
+| any other name, for example `userId` | `userId` |
+| `None` | `anonymousId` |
+
+The default list is `anonymousId`, `anonymous_id`, `deviceId`, `device_id`, `sessionId` and
+`session_id`. The field is `None` only in the SDK's server evaluation mode, which this service
+does not use. An id of unknown kind goes out as anonymous, so it is never attached to a user
+profile by mistake. `unit_key_field` is on the entry and not in `to_row()`, so it is not a column
+of the row.
 
 What to expect from this path:
 
 - The SDK calls the logger for `decide()` with type `decision` and for `track_exposure()` with type
   `exposure`. This service does both on every request, so a new user produces two rows.
 - The SDK deduplicates per unit, policy, allocation and type for one hour, in each process. Two
-  workers that both serve the same user each send that user's rows once. Deduplicate again where
-  you analyse the data.
-- `batch_size` is an upper limit. Under steady traffic the sink sends whatever is queued as soon as
-  the previous call returns, so batches are often smaller.
+  workers that both serve the same user each send that user's rows once, and the two rows have
+  different ids because they come from two decisions. Where you analyse the data, deduplicate on
+  unit key, policy and type.
+- The sink hands the forwarder full batches of `batch_size` rows. Rows that do not fill a batch go
+  out once per flush interval. In the offline demo, 4,000 rows at a batch size of 100 reach the
+  collector in about 40 requests.
 - The forwarder tries a batch three times, then raises. The sink counts the rows as `failed` and
   reports the error. The queue holds 10,000 rows and discards the oldest when it is full. Rows are
   only in memory, so a process that is killed loses what it had queued.
@@ -297,8 +314,11 @@ assignments = [entry.to_row() for entry in client.assignment_entries(decision)]
 
 Both JSON examples are shortened to one item and a few of the row's columns.
 
-`assignment_entries()` applies no deduplication and creates a new `assignment_id` on every call.
-The caller gets one row per matched policy on every request and decides how often to report it.
+`assignment_entries()` applies no deduplication. The caller gets one row per matched policy on
+every request and decides how often to report it. A row's `assignment_id` is the same every time
+it is produced for the same decision, so a response that is retried or replayed does not create a
+second row at a receiver that deduplicates on that id. A new request is a new decision, and its
+row has a new id.
 
 To try it, restart the service with `ASSIGNMENT_DELIVERY=response` and let the traffic script play
 the caller:
@@ -322,9 +342,15 @@ produces a gap in the data that nothing in this service can detect. If the calle
 an app, the rows also pass through a device you do not control.
 
 Use A when you own the service but not its callers, or when there are many callers. Use B when one
-caller already sends analytics events and you want exposure measured where the feed is shown. Do
-not run both for the same policy. The two paths create different ids for the same assignment, so
-`messageId` will not deduplicate them.
+caller already sends analytics events and you want exposure measured where the feed is shown.
+
+A receiver can deduplicate on `messageId`, which is the row's `assignment_id`, across both
+options. The row the service forwards for a decision and the row `assignment_entries()` returns for
+that decision carry the same id, and `tests/test_assignment_delivery.py` checks this. That makes a
+move from one option to the other safe to do with an overlap. It does not make the two options
+equal in volume. Option A sends a user's row once per hour and process, option B returns one on
+every request, and rows from different requests have different ids. Whichever you use, count
+distinct users per policy in the analysis, not rows.
 
 If your pipeline should carry the SDK's full decision, exposure and track events and not only the
 assignment rows, the `event_logger` option takes a `BatchingSink` in the same way.
@@ -347,10 +373,10 @@ The service reads these environment variables once at startup.
 | `ASSIGNMENT_DELIVERY` | `server` | `server` or `response` |
 | `COLLECTOR_URL` | none | Batch endpoint, required for `server` |
 | `COLLECTOR_WRITE_KEY` | empty | Basic auth user name for the collector |
-| `COLLECTOR_IDENTITY_FIELD` | `userId` | `userId` or `anonymousId` |
+| `COLLECTOR_ANONYMOUS_UNIT_FIELDS` | six names, see option A | Unit key fields sent as `anonymousId`, comma-separated |
 | `COLLECTOR_TIMEOUT_SECONDS` | `2` | Timeout of one collector request |
 | `COLLECTOR_MAX_ATTEMPTS` | `3` | Attempts per batch |
-| `ASSIGNMENT_BATCH_SIZE` | `100` | Largest batch the sink hands over |
+| `ASSIGNMENT_BATCH_SIZE` | `100` | Rows in one batch |
 | `ASSIGNMENT_FLUSH_INTERVAL_SECONDS` | `1` | Longest wait before a partial batch is sent |
 | `ASSIGNMENT_MAX_QUEUE_SIZE` | `10000` | Rows the sink holds before it discards the oldest |
 | `ASSIGNMENT_CLOSE_TIMEOUT_SECONDS` | `5` | Upper limit for the sink's final flush |
@@ -374,8 +400,8 @@ restart inside a pod but not a new pod. A persistent volume survives both, and i
 the same one, a pod that is new because of a deploy or a scale-up starts with the bundle another pod
 fetched last. The SDK writes the file through a rename, so replicas can share a path.
 
-The cache is written only when the SDK fetches over HTTP. With `TRAFFICAL_BUNDLE_FILE` set nothing
-writes it.
+The cache belongs to the SDK's own HTTP fetch. With `TRAFFICAL_BUNDLE_FILE` set the service uses a
+custom config source, and the SDK then neither reads nor writes the cache file.
 
 ## Sizing the dedup cache
 
@@ -383,12 +409,9 @@ writes it.
 twice. The SDK's default of 10,000 is meant for a single user's device. A full cache evicts its
 oldest entry, and that user's next request is logged again.
 
-Each user takes one entry per matched policy and row type. This service has one policy and two row
-types, so:
-
-```text
-entries = distinct users per process per hour x policies per request x 2
-```
+The SDK's README gives the rule: distinct units a process serves per hour, times the policies a
+unit matches, times 2 if you call `track_exposure()`. This service has one policy and calls
+`track_exposure()` on every request, so it needs two entries per user.
 
 An entry costs about 210 bytes, measured with user ids of 17 characters. The service's default of
 100,000 entries covers 50,000 users per process per hour and uses up to 21 MB in each worker. In
@@ -522,7 +545,8 @@ The tests run offline against the bundle files and a fake collector on a loopbac
 cover:
 
 - the feed returns the caller's defaults when no bundle is available
-- rows reach the collector in batches, as Segment-compatible track calls
+- rows reach the collector in full batches, as Segment-compatible track calls
+- a row has the same id on both delivery options
 - a collector that answers 503, or does not listen at all, never fails a request
 - shutdown delivers rows that were still queued
 - response mode returns the rows and sends nothing
