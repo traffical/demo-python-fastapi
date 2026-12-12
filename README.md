@@ -1,0 +1,552 @@
+# Traffical Python SDK in a FastAPI service
+
+A small feed service that integrates the [Traffical Python SDK](https://pypi.org/project/traffical/)
+the way a production service would. `GET /feed` returns a ranked list of items, and an experiment
+decides whether a user gets them ranked by recency or by popularity.
+
+The repository shows:
+
+- one SDK client per process, created and closed in the FastAPI lifespan
+- a feed that keeps working on its own defaults when Traffical has nothing to say
+- `/healthz` and `/readyz` built on the SDK's diagnostics
+- two ways to get assignment data into your own event pipeline, with no events sent to Traffical
+- a bundle cache on a volume, dedup cache sizing and a Kubernetes manifest
+- a checklist for a first rollout that starts with an A/A policy
+
+It needs Python 3.10 or newer, [uv](https://docs.astral.sh/uv/) and `traffical` 0.4.0 or newer.
+
+## Run it offline
+
+No Traffical account is needed. The service resolves against a bundle file in `bundles/`, and a
+fake collector on your machine stands in for your event pipeline.
+
+Install the dependencies:
+
+```bash
+uv sync
+```
+
+Start the fake collector in one terminal:
+
+```bash
+uv run python -m demo_tools.fake_collector --port 8001 --write-key demo-write-key
+```
+
+Start the service in a second terminal:
+
+```bash
+export TRAFFICAL_BUNDLE_FILE=bundles/feed_ab.json
+export COLLECTOR_URL=http://127.0.0.1:8001/v1/batch
+export COLLECTOR_WRITE_KEY=demo-write-key
+uv run uvicorn feed_service.app:app --port 8000
+```
+
+Ask for a feed in a third terminal:
+
+```bash
+curl -s 'http://127.0.0.1:8000/feed?user_id=user-1'
+```
+
+The answer names the ranking the user was assigned and why:
+
+```json
+{
+  "user_id": "user-1",
+  "ranking": "recency",
+  "items": [{"id": "item-01", "title": "Sourdough starter, day one", "age_hours": 2, "likes": 14}],
+  "decision_id": "dec_01M9MYAAPRDGZDWNBWZW5RAAME",
+  "reason": "resolved"
+}
+```
+
+Now send requests for 2,000 users and look at what reached the collector:
+
+```bash
+uv run python -m demo_tools.simulate_traffic --users 2000
+```
+
+```bash
+curl -s http://127.0.0.1:8001/summary
+```
+
+The summary counts rows and distinct users per policy, allocation and row type. With the bundle in
+this repository, 978 users land in `control` and 1,022 in `popularity`. `curl -s
+http://127.0.0.1:8001/messages` shows the raw track calls.
+
+Stop the service with Ctrl+C. Rows that were still queued are delivered before the process exits.
+
+## How the SDK is integrated
+
+[feed_service/experimentation.py](feed_service/experimentation.py) builds the client. The lifespan
+in [feed_service/app.py](feed_service/app.py) creates it at startup and closes it at shutdown. The
+snippets in this section are shortened, the files have the full code.
+
+```python
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    experimentation = build_experimentation(Settings.from_env())
+    ready = await asyncio.to_thread(experimentation.client.wait_for_ready, 5.0)
+    if not ready:
+        logger.warning("No Traffical bundle after 5.0 s, serving defaults until one arrives")
+    app.state.experimentation = experimentation
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(experimentation.close)
+```
+
+The handler passes its own defaults to `decide()`, picks the ranking from the result and records
+the exposure:
+
+```python
+decision = client.decide({"userId": user_id}, FEED_DEFAULTS)
+ranking = _ranking(decision.assignments)
+items = rank(ranking, _page_size(decision.assignments))
+client.track_exposure(decision)
+```
+
+Four things in that code are deliberate.
+
+`wait_for_ready(timeout=...)` waits for the first bundle, but a service that cannot get one still
+starts. It serves `FEED_DEFAULTS`, the SDK keeps fetching in the background, and
+`decision.metadata.reason` is `"no-bundle"` until a bundle arrives. No SDK method raises into the
+handler.
+
+`decide()` is a lookup against the bundle in memory. It takes well under a millisecond and makes no
+network call, so the handler calls it directly from `async def`.
+
+`_ranking()` and `_page_size()` validate what `decide()` returned. Config changes without a deploy,
+so a ranking name this build does not know falls back to the default instead of failing the
+request.
+
+`close()` is bounded. `experimentation.close()` closes the client first and the sink second, so the
+sink's last flush sees every row. `Settings.shutdown_budget_seconds` adds up the worst case, which
+is 16.6 seconds with the defaults.
+
+## Uvicorn and gunicorn
+
+Use the FastAPI lifespan as the hook in both cases.
+
+Under uvicorn the lifespan runs once in the server process. With `uvicorn --workers N` it runs once
+in each worker process.
+
+```bash
+uv run uvicorn feed_service.app:app --port 8000
+```
+
+Under gunicorn with uvicorn workers each worker runs the lifespan after gunicorn forked it. Each
+worker has its own client, its own sink and its own connection to the collector. You do not need
+the `post_fork` or `worker_exit` server hooks, and nothing is created in the master process.
+
+```bash
+uv run gunicorn -c gunicorn.conf.py feed_service.app:app
+```
+
+[gunicorn.conf.py](gunicorn.conf.py) sets `worker_class = "uvicorn_worker.UvicornWorker"` and a
+`graceful_timeout` of 30 seconds. Gunicorn kills a worker that takes longer than that to stop, so
+keep `graceful_timeout` above the shutdown budget.
+
+The SDK client itself survives a fork. This service still creates everything in the lifespan,
+because the collector's HTTP client in `CollectorForwarder` should not be shared between processes.
+
+## Health and readiness
+
+Both endpoints read `client.get_diagnostics()`, which is cheap enough to call on every probe.
+
+`GET /healthz` is the liveness probe. It answers 200 for as long as the process answers at all. A
+missing bundle or a failing collector is not fixed by a restart, so neither fails this probe.
+
+`GET /readyz` is the readiness probe. It answers 503 until the client holds a bundle. Set
+`READYZ_REQUIRES_BUNDLE=false` if you would rather serve defaults than hold traffic back. With the
+default, a new pod takes no traffic until it can assign users, and an outage of the config endpoint
+cannot take away pods that already hold a bundle. With `false`, a pod that starts during such an
+outage serves every user the default ranking and logs no assignments until the fetch succeeds.
+
+Both return the same body:
+
+```json
+{
+  "status": "ok",
+  "traffical": {
+    "has_bundle": true,
+    "config_version": "2026-01-01T00:00:00.000Z",
+    "consecutive_config_fetch_failures": 0,
+    "resolution_errors": 0,
+    "dropped_assignment_logs": 0,
+    "dropped_event_logs": 0,
+    "last_error": null
+  },
+  "assignment_sink": {"queue_size": 0, "delivered": 4000, "failed": 0, "dropped": 0}
+}
+```
+
+The example leaves out a few counters. What to watch:
+
+| Field | Meaning when it is not at its healthy value |
+|---|---|
+| `has_bundle` | `false`: every request gets the defaults |
+| `config_version` | Does not change after you publish: this process is not refreshing |
+| `consecutive_config_fetch_failures` | Above 0: refresh is failing and the values may be stale |
+| `resolution_errors` | Grows: `decide()` hit an error and returned the defaults |
+| `dropped_assignment_logs`, `dropped_event_logs` | Grows: a logger callback raised |
+| `assignment_sink.failed` | Grows: the collector refused batches after all retries |
+| `assignment_sink.dropped` | Grows: the queue was full and the oldest rows were discarded |
+
+`status` is `degraded` while there is no bundle or the last config fetch failed. The counters only
+ever grow during the life of a process, so alert on their rate and not on their value.
+
+The sink's counters are separate from the client's. The client does not know what happens to a row
+after the sink accepted it, which is why the service reports both.
+
+The `on_error` hook in `experimentation.py` sends every error the SDK contained to the
+`feed_service.traffical` logger, with the traceback. The SDK calls it at most once every five
+minutes for each distinct failure. Put your error tracker's capture call there if you use one. The
+same function is the sink's `on_error`, so a failing collector is reported the same way.
+
+`POST /internal/refresh-config` calls `client.refresh_config()`, which fetches the bundle now
+instead of at the next interval. Keep that route off the public network.
+
+## Getting assignment rows into your own pipeline
+
+The client runs with `disable_cloud_events=True`, so it sends no events to Traffical. The only
+request it makes to Traffical is the bundle fetch. Assignment rows reach your pipeline in one of
+two ways, chosen with `ASSIGNMENT_DELIVERY`.
+
+### Option A: the service forwards the rows
+
+`ASSIGNMENT_DELIVERY=server` is the default. The client's `assignment_logger` is a `BatchingSink`,
+which only appends the row to a queue in memory. A background thread hands batches to
+`CollectorForwarder` in [feed_service/forwarding.py](feed_service/forwarding.py), which posts them
+to `COLLECTOR_URL`:
+
+```python
+forwarder = CollectorForwarder(collector_url, write_key)
+sink = BatchingSink(forwarder, batch_size=100, flush_interval_seconds=1.0)
+client = TrafficalClient(
+    TrafficalClientOptions(..., assignment_logger=sink, disable_cloud_events=True)
+)
+```
+
+Each row becomes one Segment-compatible `track` call. The write key is the basic auth user name.
+
+```json
+{
+  "type": "track",
+  "event": "Experiment Assignment",
+  "messageId": "asn_01M9MYAAPRAX5W500NHVGKK00H",
+  "timestamp": "2026-01-15T10:55:56.120Z",
+  "userId": "user-1",
+  "properties": {
+    "unit_key": "user-1",
+    "policy_key": "feed-ranking",
+    "allocation_key": "control",
+    "type": "exposure",
+    "decision_id": "dec_01M9MYAAPRDGZDWNBWZW5RAAME",
+    "config_version": "2026-01-01T00:00:00.000Z"
+  }
+}
+```
+
+`properties` is `entry.to_row()` unchanged. The example shows six of its columns. `messageId` is
+the row's `assignment_id`, so a collector that deduplicates on `messageId` can receive a retried
+batch without counting it twice. Set `COLLECTOR_IDENTITY_FIELD=anonymousId` if your unit key is a
+device or session id and not a user id.
+
+What to expect from this path:
+
+- The SDK calls the logger for `decide()` with type `decision` and for `track_exposure()` with type
+  `exposure`. This service does both on every request, so a new user produces two rows.
+- The SDK deduplicates per unit, policy, allocation and type for one hour, in each process. Two
+  workers that both serve the same user each send that user's rows once. Deduplicate again where
+  you analyse the data.
+- `batch_size` is an upper limit. Under steady traffic the sink sends whatever is queued as soon as
+  the previous call returns, so batches are often smaller.
+- The forwarder tries a batch three times, then raises. The sink counts the rows as `failed` and
+  reports the error. The queue holds 10,000 rows and discards the oldest when it is full. Rows are
+  only in memory, so a process that is killed loses what it had queued.
+- No request waits for the collector. The tests run the feed against a collector that answers 503
+  and against one that is not listening.
+
+### Option B: the caller reports the rows
+
+With `ASSIGNMENT_DELIVERY=response` the service sends nothing. It returns the rows in the response
+and the caller reports them through the pipeline it already has:
+
+```python
+assignments = [entry.to_row() for entry in client.assignment_entries(decision)]
+```
+
+```json
+{
+  "user_id": "user-1",
+  "ranking": "recency",
+  "items": [{"id": "item-01", "title": "Sourdough starter, day one", "age_hours": 2, "likes": 14}],
+  "decision_id": "dec_01M9MYAAPRDGZDWNBWZW5RAAME",
+  "reason": "resolved",
+  "assignments": [
+    {
+      "unit_key": "user-1",
+      "policy_key": "feed-ranking",
+      "allocation_key": "control",
+      "type": "decision",
+      "assignment_id": "asn_01M9MYAAPRAX5W500NHVGKK00H"
+    }
+  ]
+}
+```
+
+Both JSON examples are shortened to one item and a few of the row's columns.
+
+`assignment_entries()` applies no deduplication and creates a new `assignment_id` on every call.
+The caller gets one row per matched policy on every request and decides how often to report it.
+
+To try it, restart the service with `ASSIGNMENT_DELIVERY=response` and let the traffic script play
+the caller:
+
+```bash
+uv run python -m demo_tools.simulate_traffic --users 2000 --repeat 2 --report-to http://127.0.0.1:8001/v1/batch
+```
+
+It sends 4,000 requests and reports 2,000 rows, one per user and policy.
+
+### Which one to use
+
+Option A keeps callers unchanged. You pay for it with an outbound connection and a write key in the
+service, a queue in memory that a killed process loses, and rows that mean "the service returned
+this ranking" and not "the user saw it".
+
+Option B needs no queue, no credentials and no outbound call in the service. The caller can report
+the row at the moment it renders the feed, which is the better exposure signal. You pay for it in
+every caller. Each one has to report the rows and deduplicate them, and a caller that forgets
+produces a gap in the data that nothing in this service can detect. If the caller is a browser or
+an app, the rows also pass through a device you do not control.
+
+Use A when you own the service but not its callers, or when there are many callers. Use B when one
+caller already sends analytics events and you want exposure measured where the feed is shown. Do
+not run both for the same policy. The two paths create different ids for the same assignment, so
+`messageId` will not deduplicate them.
+
+If your pipeline should carry the SDK's full decision, exposure and track events and not only the
+assignment rows, the `event_logger` option takes a `BatchingSink` in the same way.
+
+## Configuration
+
+The service reads these environment variables once at startup.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `TRAFFICAL_API_KEY`, `TRAFFICAL_PROJECT_ID`, `TRAFFICAL_ORG_ID` | none | Required unless `TRAFFICAL_BUNDLE_FILE` is set |
+| `TRAFFICAL_ENV` | `production` | Environment to resolve for |
+| `TRAFFICAL_BUNDLE_FILE` | unset | Resolve against this file and fetch nothing |
+| `TRAFFICAL_CONFIG_CACHE_PATH` | unset | File that keeps the last fetched bundle |
+| `TRAFFICAL_REFRESH_INTERVAL_SECONDS` | `60` | Bundle refresh interval |
+| `TRAFFICAL_READY_TIMEOUT_SECONDS` | `5` | How long startup waits for the first bundle |
+| `TRAFFICAL_CLOSE_TIMEOUT_SECONDS` | `5` | Upper limit for `client.close()` |
+| `TRAFFICAL_DEDUP_MAX_ENTRIES` | `100000` | Size of each dedup cache |
+| `READYZ_REQUIRES_BUNDLE` | `true` | Whether `/readyz` fails without a bundle |
+| `ASSIGNMENT_DELIVERY` | `server` | `server` or `response` |
+| `COLLECTOR_URL` | none | Batch endpoint, required for `server` |
+| `COLLECTOR_WRITE_KEY` | empty | Basic auth user name for the collector |
+| `COLLECTOR_IDENTITY_FIELD` | `userId` | `userId` or `anonymousId` |
+| `COLLECTOR_TIMEOUT_SECONDS` | `2` | Timeout of one collector request |
+| `COLLECTOR_MAX_ATTEMPTS` | `3` | Attempts per batch |
+| `ASSIGNMENT_BATCH_SIZE` | `100` | Largest batch the sink hands over |
+| `ASSIGNMENT_FLUSH_INTERVAL_SECONDS` | `1` | Longest wait before a partial batch is sent |
+| `ASSIGNMENT_MAX_QUEUE_SIZE` | `10000` | Rows the sink holds before it discards the oldest |
+| `ASSIGNMENT_CLOSE_TIMEOUT_SECONDS` | `5` | Upper limit for the sink's final flush |
+
+A value that cannot be used stops the service at startup with a message that names the variable.
+
+To run against a real project, unset `TRAFFICAL_BUNDLE_FILE` and set the three identifiers, a
+server-side API key and `TRAFFICAL_CONFIG_CACHE_PATH`. Point `COLLECTOR_URL` at your collector's
+batch endpoint. For Segment that is `https://api.segment.io/v1/batch`.
+
+## Config cache on a volume
+
+`config_cache_path` names a file in which the SDK keeps the last bundle it fetched. A process that
+starts while the config endpoint cannot be reached resolves against that file. Without it, such a
+process serves defaults to everyone, and users who were in a treatment see the control experience
+until the endpoint is back.
+
+Where the file lives decides when it helps. A container's own filesystem is gone when the container
+is replaced, which is exactly when a process starts fresh. An `emptyDir` volume survives a container
+restart inside a pod but not a new pod. A persistent volume survives both, and if all replicas mount
+the same one, a pod that is new because of a deploy or a scale-up starts with the bundle another pod
+fetched last. The SDK writes the file through a rename, so replicas can share a path.
+
+The cache is written only when the SDK fetches over HTTP. With `TRAFFICAL_BUNDLE_FILE` set nothing
+writes it.
+
+## Sizing the dedup cache
+
+`dedup_max_entries` sets the size of the cache that stops the SDK from logging the same assignment
+twice. The SDK's default of 10,000 is meant for a single user's device. A full cache evicts its
+oldest entry, and that user's next request is logged again.
+
+Each user takes one entry per matched policy and row type. This service has one policy and two row
+types, so:
+
+```text
+entries = distinct users per process per hour x policies per request x 2
+```
+
+An entry costs about 210 bytes, measured with user ids of 17 characters. The service's default of
+100,000 entries covers 50,000 users per process per hour and uses up to 21 MB in each worker. In
+response mode the cache stays empty, because nothing is logged.
+
+Undersizing does not corrupt anything. It produces extra rows for users you have already logged,
+which the analysis has to deduplicate anyway.
+
+## Kubernetes
+
+[deploy/kubernetes.yaml](deploy/kubernetes.yaml) is a Deployment with the cache volume, both probes
+and a grace period that fits the shutdown budget. The part that matters:
+
+```yaml
+spec:
+  # Above the shutdown budget: 5 s client + 5 s sink + 6.6 s for one
+  # collector call in flight, plus the time in-flight requests take.
+  terminationGracePeriodSeconds: 30
+  containers:
+    - name: feed-service
+      env:
+        - name: TRAFFICAL_CONFIG_CACHE_PATH
+          value: "/var/cache/traffical/bundle.json"
+        - name: TRAFFICAL_CLOSE_TIMEOUT_SECONDS
+          value: "5"
+      volumeMounts:
+        - name: traffical-cache
+          mountPath: /var/cache/traffical
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: http
+        periodSeconds: 5
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: http
+        periodSeconds: 10
+  volumes:
+    - name: traffical-cache
+      persistentVolumeClaim:
+        claimName: feed-service-traffical-cache
+```
+
+On SIGTERM a worker finishes its requests and then runs the lifespan shutdown. Kubernetes sends
+SIGKILL when `terminationGracePeriodSeconds` is over, and rows still queued at that point are lost.
+Keep the limits in order. `close_timeout_seconds` is part of the shutdown budget, the budget stays
+below gunicorn's `graceful_timeout`, and `graceful_timeout` stays at or below
+`terminationGracePeriodSeconds`.
+
+The manifest assumes an image that contains this repository with its dependencies installed. The
+repository does not include a Dockerfile.
+
+## A safe first rollout
+
+The first policy you run should change nothing for users. It tests the integration, not an idea.
+
+1. Deploy the service with the SDK and no policy that touches the feed. Every decision has the
+   reason `default`. Check `/healthz` on each replica. `has_bundle` is true, `config_version`
+   changes when you publish a config change, and `resolution_errors` stays at 0.
+
+2. Start an A/A policy. Give it the allocation shares you plan to use later, and give every
+   allocation the same parameter values. [bundles/feed_aa.json](bundles/feed_aa.json) shows the
+   shape: two allocations of 50 % that both set `feed.ranking` to `recency`.
+
+3. Compare the number of users per allocation with the expected shares. Count distinct users, not
+   rows:
+
+   ```sql
+   SELECT allocation_key, COUNT(DISTINCT unit_key) AS users
+   FROM experiment_assignments
+   WHERE policy_key = 'feed-ranking-aa' AND type = 'exposure'
+   GROUP BY allocation_key;
+   ```
+
+   For `n` users and an expected share `p`, one standard deviation of the observed share is
+   `sqrt(p * (1 - p) / n)`. With 2,000 users at 50 % that is 1.1 percentage points. A split that
+   is off by more than three standard deviations needs an explanation before you go on. Usual
+   causes are rows lost on one path, a unit key that differs between requests of the same user,
+   and callers that only report for some users.
+
+4. Check that rows arrive once per user and policy. No user may appear under two allocations of the
+   same policy:
+
+   ```sql
+   SELECT unit_key
+   FROM experiment_assignments
+   WHERE policy_key = 'feed-ranking-aa'
+   GROUP BY unit_key
+   HAVING COUNT(DISTINCT allocation_key) > 1;
+   ```
+
+   This query must return nothing. Then look at rows per user and type. One process sends a user's
+   row once per hour, so the number of rows per user in an hour should not exceed the number of
+   worker processes. Many more means the unit key is unstable or the dedup cache is too small. Also
+   compare the number of users in the table with the number of users in your request logs. Fewer
+   users in the table means rows are lost, and `assignment_sink.failed` and
+   `assignment_sink.dropped` say where.
+
+5. Confirm the A/A changed nothing. Your metrics should show no difference between the allocations
+   beyond noise. A difference here is a fault in the pipeline or the analysis, and it would show up
+   in every later experiment.
+
+6. Ramp. Replace the A/A policy with the real one at a small share, repeat the count check from
+   step 3 at that share, watch `/healthz` and your service metrics, then raise the share in steps.
+
+To rehearse steps 2 to 4 on your machine, run the offline demo with
+`TRAFFICAL_BUNDLE_FILE=bundles/feed_aa.json` and read the collector's `/summary`. Every user gets
+`ranking=recency`, the shares are 0.489 and 0.511 for 2,000 users, and `repeated_rows` and
+`units_in_several_allocations` are 0. `tests/test_feed.py` runs the same check.
+
+## Tests
+
+```bash
+uv run pytest
+```
+
+```bash
+uv run ruff check .
+```
+
+```bash
+uv run ruff format --check .
+```
+
+```bash
+uv run mypy
+```
+
+The tests run offline against the bundle files and a fake collector on a loopback port. They
+cover:
+
+- the feed returns the caller's defaults when no bundle is available
+- rows reach the collector in batches, as Segment-compatible track calls
+- a collector that answers 503, or does not listen at all, never fails a request
+- shutdown delivers rows that were still queued
+- response mode returns the rows and sends nothing
+- readiness with and without a bundle, and the `on_error` hook
+
+## Layout
+
+```text
+feed_service/
+  app.py               lifespan, /feed, /healthz, /readyz
+  experimentation.py   client options, sink, on_error hook, shutdown order
+  forwarding.py        track envelope and the collector forwarder
+  settings.py          environment variables
+  ranking.py           the items and the two rankings
+demo_tools/
+  fake_collector.py    local collector with /summary and /messages
+  simulate_traffic.py  requests for many users, optionally reporting as the caller
+bundles/               an A/B bundle and an A/A bundle for offline runs
+deploy/kubernetes.yaml Deployment with probes, cache volume and grace period
+gunicorn.conf.py       uvicorn workers and graceful timeout
+tests/
+```
+
+## Licence
+
+MIT. The Traffical Python SDK is MIT too, and its source is on
+[GitHub](https://github.com/traffical/python-sdk).

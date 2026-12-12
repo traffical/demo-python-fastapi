@@ -1,0 +1,97 @@
+# The feed service on Kubernetes. Replace the image, the collector URL and the
+# identifiers with your own. The secret holds TRAFFICAL_API_KEY and
+# COLLECTOR_WRITE_KEY.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: feed-service-traffical-cache
+spec:
+  # Every replica mounts the same claim, so a new pod starts with the bundle
+  # another pod fetched last. The SDK replaces the file through a rename, so
+  # replicas can share one path.
+  accessModes: ["ReadWriteMany"]
+  resources:
+    requests:
+      storage: 16Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: feed-service
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: feed-service
+  template:
+    metadata:
+      labels:
+        app: feed-service
+    spec:
+      # Above the service's shutdown budget. With the values below that is
+      # 5 s for the client, 5 s for the sink and 6.6 s for one collector call
+      # in flight, 16.6 s in total, plus the time in-flight requests take.
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: feed-service
+          image: registry.example.com/feed-service:1.0.0
+          args: ["gunicorn", "-c", "gunicorn.conf.py", "feed_service.app:app"]
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: BIND
+              value: "0.0.0.0:8000"
+            - name: WEB_CONCURRENCY
+              value: "2"
+            - name: TRAFFICAL_PROJECT_ID
+              value: "proj_..."
+            - name: TRAFFICAL_ORG_ID
+              value: "org_..."
+            - name: TRAFFICAL_ENV
+              value: "production"
+            - name: TRAFFICAL_CONFIG_CACHE_PATH
+              value: "/var/cache/traffical/bundle.json"
+            - name: TRAFFICAL_CLOSE_TIMEOUT_SECONDS
+              value: "5"
+            - name: TRAFFICAL_DEDUP_MAX_ENTRIES
+              value: "100000"
+            - name: ASSIGNMENT_DELIVERY
+              value: "server"
+            - name: ASSIGNMENT_CLOSE_TIMEOUT_SECONDS
+              value: "5"
+            - name: COLLECTOR_URL
+              value: "https://collector.example.com/v1/batch"
+          envFrom:
+            - secretRef:
+                name: feed-service-secrets
+          volumeMounts:
+            - name: traffical-cache
+              mountPath: /var/cache/traffical
+          # Not ready until the client holds a bundle. With the cache volume
+          # that is true right after start, also while the config endpoint
+          # cannot be reached.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 3
+          # Always 200 while the process answers. A missing bundle or a
+          # failing collector must not restart the pod.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: traffical-cache
+          persistentVolumeClaim:
+            claimName: feed-service-traffical-cache
