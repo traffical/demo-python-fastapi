@@ -1,5 +1,5 @@
 {
-  "version": "2026-01-01T00:00:00.000Z",
+  "version": "2026-01-03T00:00:00.000Z",
   "orgId": "org_demo",
   "projectId": "proj_demo",
   "env": "production",
@@ -9,9 +9,23 @@
   },
   "parameters": [
     {
-      "key": "feed.ranking",
-      "type": "string",
-      "default": "recency",
+      "key": "feed.ranking.recency_weight",
+      "type": "number",
+      "default": 1.0,
+      "layerId": "layer_feed_ranking",
+      "namespace": "feed"
+    },
+    {
+      "key": "feed.ranking.popularity_weight",
+      "type": "number",
+      "default": 0.0,
+      "layerId": "layer_feed_ranking",
+      "namespace": "feed"
+    },
+    {
+      "key": "feed.ranking.recency_half_life_hours",
+      "type": "number",
+      "default": 24,
       "layerId": "layer_feed_ranking",
       "namespace": "feed"
     },
@@ -28,27 +42,29 @@
       "id": "layer_feed_ranking",
       "policies": [
         {
-          "id": "policy_feed_ranking",
-          "key": "feed-ranking",
+          "id": "policy_feed_ranking_blend",
+          "key": "feed-ranking-blend",
           "state": "running",
           "kind": "static",
           "allocations": [
             {
-              "id": "alloc_feed_ranking_control",
+              "id": "alloc_feed_ranking_blend_control",
               "name": "control",
               "key": "control",
               "bucketRange": [0, 499],
               "overrides": {
-                "feed.ranking": "recency"
+                "feed.ranking.recency_weight": 1.0,
+                "feed.ranking.popularity_weight": 0.0
               }
             },
             {
-              "id": "alloc_feed_ranking_popularity",
-              "name": "popularity",
-              "key": "popularity",
+              "id": "alloc_feed_ranking_blend_blend",
+              "name": "blend",
+              "key": "blend",
               "bucketRange": [500, 999],
               "overrides": {
-                "feed.ranking": "popularity"
+                "feed.ranking.recency_weight": 0.6,
+                "feed.ranking.popularity_weight": 0.4
               }
             }
           ],

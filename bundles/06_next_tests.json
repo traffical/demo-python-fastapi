@@ -1,0 +1,134 @@
+{
+  "version": "2026-01-06T00:00:00.000Z",
+  "orgId": "org_demo",
+  "projectId": "proj_demo",
+  "env": "production",
+  "hashing": {
+    "unitKey": "userId",
+    "bucketCount": 1000
+  },
+  "parameters": [
+    {
+      "key": "feed.ranking.recency_weight",
+      "type": "number",
+      "default": 0.6,
+      "layerId": "layer_feed_ranking",
+      "namespace": "feed"
+    },
+    {
+      "key": "feed.ranking.popularity_weight",
+      "type": "number",
+      "default": 0.4,
+      "layerId": "layer_feed_ranking",
+      "namespace": "feed"
+    },
+    {
+      "key": "feed.ranking.recency_half_life_hours",
+      "type": "number",
+      "default": 24,
+      "layerId": "layer_feed_ranking",
+      "namespace": "feed"
+    },
+    {
+      "key": "feed.page_size",
+      "type": "number",
+      "default": 10,
+      "layerId": "layer_feed_layout",
+      "namespace": "feed"
+    }
+  ],
+  "layers": [
+    {
+      "id": "layer_feed_ranking",
+      "policies": [
+        {
+          "id": "policy_feed_popularity_sweep",
+          "key": "feed-popularity-sweep",
+          "state": "running",
+          "kind": "static",
+          "allocations": [
+            {
+              "id": "alloc_feed_popularity_sweep_p40",
+              "name": "p40",
+              "key": "p40",
+              "bucketRange": [0, 249],
+              "overrides": {
+                "feed.ranking.recency_weight": 0.6,
+                "feed.ranking.popularity_weight": 0.4
+              }
+            },
+            {
+              "id": "alloc_feed_popularity_sweep_p20",
+              "name": "p20",
+              "key": "p20",
+              "bucketRange": [250, 499],
+              "overrides": {
+                "feed.ranking.recency_weight": 0.8,
+                "feed.ranking.popularity_weight": 0.2
+              }
+            },
+            {
+              "id": "alloc_feed_popularity_sweep_p60",
+              "name": "p60",
+              "key": "p60",
+              "bucketRange": [500, 749],
+              "overrides": {
+                "feed.ranking.recency_weight": 0.4,
+                "feed.ranking.popularity_weight": 0.6
+              }
+            },
+            {
+              "id": "alloc_feed_popularity_sweep_p80",
+              "name": "p80",
+              "key": "p80",
+              "bucketRange": [750, 999],
+              "overrides": {
+                "feed.ranking.recency_weight": 0.2,
+                "feed.ranking.popularity_weight": 0.8
+              }
+            }
+          ],
+          "conditions": []
+        }
+      ]
+    },
+    {
+      "id": "layer_feed_layout",
+      "policies": [
+        {
+          "id": "policy_feed_page_size_ios",
+          "key": "feed-page-size-ios",
+          "state": "running",
+          "kind": "static",
+          "allocations": [
+            {
+              "id": "alloc_feed_page_size_ios_control",
+              "name": "control",
+              "key": "control",
+              "bucketRange": [0, 499],
+              "overrides": {
+                "feed.page_size": 10
+              }
+            },
+            {
+              "id": "alloc_feed_page_size_ios_short",
+              "name": "short",
+              "key": "short",
+              "bucketRange": [500, 999],
+              "overrides": {
+                "feed.page_size": 6
+              }
+            }
+          ],
+          "conditions": [
+            {
+              "field": "platform",
+              "op": "eq",
+              "value": "ios"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

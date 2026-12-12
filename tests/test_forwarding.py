@@ -10,12 +10,8 @@ import httpx
 import pytest
 from traffical import AssignmentLogEntry
 
-from feed_service.forwarding import (
-    CollectorError,
-    CollectorForwarder,
-    identity_field,
-    track_envelope,
-)
+from feed_service.assignment_rows import assignment_row, identity_field, track_envelope
+from feed_service.forwarding import CollectorError, CollectorForwarder
 
 URL = "http://collector.test/v1/batch"
 
@@ -63,9 +59,9 @@ class ScriptedCollector:
 
 
 def test_envelope_maps_the_row_onto_a_track_call() -> None:
-    row = entry().to_row()
+    row = assignment_row(entry())
 
-    envelope = track_envelope(row, "userId")
+    envelope = track_envelope(row)
 
     assert envelope == {
         "type": "track",
@@ -75,7 +71,9 @@ def test_envelope_maps_the_row_onto_a_track_call() -> None:
         "userId": "user-1",
         "properties": row,
     }
-    assert track_envelope(row, "anonymousId")["anonymousId"] == "user-1"
+    anonymous = track_envelope(assignment_row(entry(unit_key_field="deviceId")))
+    assert anonymous["anonymousId"] == "user-1"
+    assert "userId" not in anonymous
 
 
 @pytest.mark.parametrize(
@@ -115,8 +113,12 @@ def test_each_row_in_a_batch_gets_its_own_identity_field() -> None:
     assert batch[0]["userId"] == "user-1" and "anonymousId" not in batch[0]
     assert batch[1]["anonymousId"] == "device-9" and "userId" not in batch[1]
     assert batch[2]["anonymousId"] == "unknown-3" and "userId" not in batch[2]
-    # The field name is not a column of the row.
-    assert all("unit_key_field" not in message["properties"] for message in batch)
+    # The field name travels with the row, so a later reader can tell the ids apart.
+    assert [message["properties"]["unit_key_field"] for message in batch] == [
+        "userId",
+        "deviceId",
+        None,
+    ]
 
 
 def test_one_request_per_batch_with_the_write_key_as_basic_auth_user() -> None:

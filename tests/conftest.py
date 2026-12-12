@@ -16,8 +16,13 @@ from feed_service.app import create_app
 from feed_service.settings import Settings
 
 BUNDLES = Path(__file__).resolve().parents[1] / "bundles"
-AB_BUNDLE = BUNDLES / "feed_ab.json"
-AA_BUNDLE = BUNDLES / "feed_aa.json"
+DEFAULTS_BUNDLE = BUNDLES / "01_defaults.json"
+AA_BUNDLE = BUNDLES / "02_aa.json"
+AB_BUNDLE = BUNDLES / "03_ab.json"
+ROLLOUT_BUNDLE = BUNDLES / "04_rollout.json"
+NEW_DEFAULT_BUNDLE = BUNDLES / "05_new_default.json"
+NEXT_TESTS_BUNDLE = BUNDLES / "06_next_tests.json"
+AB_BUNDLE_VERSION = "2026-01-03T00:00:00.000Z"
 WRITE_KEY = "test-write-key"
 
 SettingsFactory = Callable[..., Settings]

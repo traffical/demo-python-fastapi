@@ -7,10 +7,11 @@ import socket
 from traffical import AssignmentType
 
 from demo_tools.fake_collector import FakeCollector
-from feed_service.app import FEED_DEFAULTS
-from feed_service.experimentation import build_experimentation
-from feed_service.forwarding import EVENT_NAME
-from tests.conftest import SettingsFactory, running_service, wait_until
+from feed_service.assignment_rows import EVENT_NAME
+from feed_service.forwarding import AssignmentPipeline
+from feed_service.parameters import FEED_DEFAULTS
+from feed_service.traffical_client import build_traffical_client, log_contained_error
+from tests.conftest import AB_BUNDLE_VERSION, SettingsFactory, running_service, wait_until
 
 
 def test_rows_reach_the_collector_in_batches(
@@ -57,7 +58,7 @@ def test_rows_are_segment_compatible_track_calls(
         body = service.get("/feed", params={"user_id": "user-7"}).json()
 
     messages = collector.messages
-    assert [message["properties"]["type"] for message in messages] == ["decision", "exposure"]
+    assert [m["properties"]["source_type"] for m in messages] == ["decision", "exposure"]
     for message in messages:
         properties = message["properties"]
         assert message["type"] == "track"
@@ -65,12 +66,16 @@ def test_rows_are_segment_compatible_track_calls(
         assert message["userId"] == "user-7"
         assert "anonymousId" not in message
         assert message["messageId"] == properties["assignment_id"]
-        assert message["timestamp"] == properties["timestamp"]
+        assert message["timestamp"] == properties["assigned_at"]
         assert properties["unit_key"] == "user-7"
-        assert properties["policy_key"] == "feed-ranking"
-        assert properties["allocation_key"] in ("control", "popularity")
+        assert properties["unit_key_field"] == "userId"
+        assert properties["policy_key"] == "feed-ranking-blend"
+        assert properties["allocation_key"] in ("control", "blend")
+        assert properties["layer_id"] == "layer_feed_ranking"
         assert properties["decision_id"] == body["decision_id"]
-        assert properties["config_version"] == "2026-01-01T00:00:00.000Z"
+        assert properties["config_version"] == AB_BUNDLE_VERSION
+        # No property shares a name with a field of the track call itself.
+        assert not {"type", "timestamp", "anonymous_id", "user_id"} & set(properties)
     assert len({message["messageId"] for message in messages}) == 2
     # In server delivery mode the response carries no rows.
     assert "assignments" not in body
@@ -97,7 +102,8 @@ def test_repeat_requests_send_one_row_per_unit_policy_and_type(
         for _ in range(10):
             service.get("/feed", params={"user_id": "user-1"})
 
-    assert sorted(m["properties"]["type"] for m in collector.messages) == ["decision", "exposure"]
+    row_types = sorted(m["properties"]["source_type"] for m in collector.messages)
+    assert row_types == ["decision", "exposure"]
     assert collector.summary()["repeated_rows"] == 0
 
 
@@ -162,24 +168,27 @@ def test_a_row_has_the_same_id_on_both_delivery_paths(
 ) -> None:
     """A receiver can deduplicate on messageId, whichever way a row reached it."""
     row_types: tuple[AssignmentType, ...] = ("decision", "exposure")
-    experimentation = build_experimentation(make_settings())
-    client = experimentation.client
+    settings = make_settings()
+    pipeline = AssignmentPipeline.start(settings, on_error=log_contained_error)
+    traffical = build_traffical_client(settings, assignment_logger=pipeline.sink)
     try:
-        assert client.wait_for_ready(2.0)
-        decision = client.decide({"userId": "user-7"}, FEED_DEFAULTS)
-        client.track_exposure(decision)
+        assert traffical.wait_for_ready(2.0)
+        decision = traffical.decide({"userId": "user-7"}, FEED_DEFAULTS)
+        traffical.track_exposure(decision)
         # What the response path would return for the same decision, asked twice.
         in_response = {
             (entry.type, entry.id)
             for _ in range(2)
             for row_type in row_types
-            for entry in client.assignment_entries(decision, row_type)
+            for entry in traffical.assignment_entries(decision, row_type)
         }
     finally:
-        experimentation.close()
+        traffical.close(settings.close_timeout_seconds)
+        pipeline.close(settings.sink_close_timeout_seconds)
 
     forwarded = {
-        (message["properties"]["type"], message["messageId"]) for message in collector.messages
+        (message["properties"]["source_type"], message["messageId"])
+        for message in collector.messages
     }
     assert len(forwarded) == 2
     assert forwarded == in_response
@@ -198,10 +207,11 @@ def test_response_mode_returns_the_rows_and_sends_nothing(
     for body in (first, second):
         (row,) = body["assignments"]
         assert row["unit_key"] == "user-7"
-        assert row["type"] == "decision"
-        assert row["policy_key"] == "feed-ranking"
-        expected_allocation = "control" if body["ranking"] == "recency" else "popularity"
-        assert row["allocation_key"] == expected_allocation
+        assert row["unit_key_field"] == "userId"
+        assert row["source_type"] == "decision"
+        assert row["policy_key"] == "feed-ranking-blend"
+        blended = body["parameters"]["popularity_weight"] > 0
+        assert row["allocation_key"] == ("blend" if blended else "control")
         assert row["decision_id"] == body["decision_id"]
     # No deduplication here: the caller gets a row on every request. Each
     # request is a new decision, so its row has a new id.

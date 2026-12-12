@@ -1,0 +1,70 @@
+{
+  "version": "2026-01-04T00:00:00.000Z",
+  "orgId": "org_demo",
+  "projectId": "proj_demo",
+  "env": "production",
+  "hashing": {
+    "unitKey": "userId",
+    "bucketCount": 1000
+  },
+  "parameters": [
+    {
+      "key": "feed.ranking.recency_weight",
+      "type": "number",
+      "default": 1.0,
+      "layerId": "layer_feed_ranking",
+      "namespace": "feed"
+    },
+    {
+      "key": "feed.ranking.popularity_weight",
+      "type": "number",
+      "default": 0.0,
+      "layerId": "layer_feed_ranking",
+      "namespace": "feed"
+    },
+    {
+      "key": "feed.ranking.recency_half_life_hours",
+      "type": "number",
+      "default": 24,
+      "layerId": "layer_feed_ranking",
+      "namespace": "feed"
+    },
+    {
+      "key": "feed.page_size",
+      "type": "number",
+      "default": 10,
+      "layerId": "layer_feed_layout",
+      "namespace": "feed"
+    }
+  ],
+  "layers": [
+    {
+      "id": "layer_feed_ranking",
+      "policies": [
+        {
+          "id": "policy_feed_ranking_blend_rollout",
+          "key": "feed-ranking-blend-rollout",
+          "state": "running",
+          "kind": "static",
+          "allocations": [
+            {
+              "id": "alloc_feed_ranking_blend_rollout_blend",
+              "name": "blend",
+              "key": "blend",
+              "bucketRange": [0, 249],
+              "overrides": {
+                "feed.ranking.recency_weight": 0.6,
+                "feed.ranking.popularity_weight": 0.4
+              }
+            }
+          ],
+          "conditions": []
+        }
+      ]
+    },
+    {
+      "id": "layer_feed_layout",
+      "policies": []
+    }
+  ]
+}

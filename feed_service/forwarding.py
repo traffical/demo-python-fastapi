@@ -1,29 +1,29 @@
-"""Forwards assignment rows to an HTTP collector as Segment-compatible track calls.
+"""Sends assignment rows to an HTTP collector, off the request path.
 
-``CollectorForwarder`` is the handler of a ``BatchingSink``. The sink calls
-it from its own background thread with a list of entries, so nothing in this
-module runs on a request.
+``AssignmentPipeline`` is what the service starts in server delivery mode: a
+``BatchingSink`` that the Traffical client logs to, and the
+``CollectorForwarder`` that the sink hands its batches to. The sink calls the
+forwarder from its own background thread, so nothing in this module runs on
+a request.
 """
 
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Any
 
 import httpx
-from traffical import AssignmentLogEntry
+from traffical import AssignmentLogEntry, BatchingSink, ErrorCallback
 
-IdentityField = Literal["userId", "anonymousId"]
-
-EVENT_NAME = "Experiment Assignment"
-
-# Context field names whose values identify a device or a session, not a
-# known user. A unit key read from one of them is sent as ``anonymousId``.
-DEFAULT_ANONYMOUS_UNIT_FIELDS: frozenset[str] = frozenset(
-    {"anonymousId", "anonymous_id", "deviceId", "device_id", "sessionId", "session_id"}
+from feed_service.assignment_rows import (
+    DEFAULT_ANONYMOUS_UNIT_FIELDS,
+    assignment_row,
+    track_envelope,
 )
+from feed_service.settings import Settings
 
 # Worth another attempt: the collector may accept the same batch later.
 RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504})
@@ -31,47 +31,6 @@ RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 
 class CollectorError(Exception):
     """The collector did not accept a batch."""
-
-
-def identity_field(
-    unit_key_field: str | None,
-    anonymous_unit_fields: Collection[str] = DEFAULT_ANONYMOUS_UNIT_FIELDS,
-) -> IdentityField:
-    """Whether a unit key goes out as ``userId`` or as ``anonymousId``.
-
-    ``unit_key_field`` is ``AssignmentLogEntry.unit_key_field``, the name of
-    the context field the unit key was read from. The rule:
-
-    - a field listed in ``anonymous_unit_fields`` is an anonymous id
-    - any other field name is a user id
-    - ``None`` is an anonymous id. The SDK does not know the field in server
-      evaluation mode, and an id of unknown kind should not be attached to a
-      user profile.
-    """
-    if unit_key_field is None or unit_key_field in anonymous_unit_fields:
-        return "anonymousId"
-    return "userId"
-
-
-def track_envelope(row: Mapping[str, Any], identity: IdentityField) -> dict[str, Any]:
-    """One assignment row as a Segment-compatible ``track`` call.
-
-    ``row`` is ``AssignmentLogEntry.to_row()``. Its ``assignment_id`` becomes
-    the ``messageId``. The SDK derives that id from the decision, the layer,
-    the policy and the row type, so a collector that deduplicates on
-    ``messageId`` counts a row once, whether it arrives in a retried batch,
-    from this forwarder or from a caller that reports the same decision.
-    ``identity`` says whether the unit key is sent as ``userId`` or as
-    ``anonymousId``, see ``identity_field``.
-    """
-    return {
-        "type": "track",
-        "event": EVENT_NAME,
-        "messageId": row["assignment_id"],
-        "timestamp": row["timestamp"],
-        identity: row["unit_key"],
-        "properties": dict(row),
-    }
 
 
 class CollectorForwarder:
@@ -129,8 +88,7 @@ class CollectorForwarder:
         self._client.close()
 
     def _envelope(self, entry: AssignmentLogEntry) -> dict[str, Any]:
-        identity = identity_field(entry.unit_key_field, self._anonymous_unit_fields)
-        return track_envelope(entry.to_row(), identity)
+        return track_envelope(assignment_row(entry), self._anonymous_unit_fields)
 
     def _post(self, payload: dict[str, Any]) -> tuple[CollectorError | None, bool]:
         """One attempt: the error it ended with (None on success) and whether to retry."""
@@ -142,6 +100,63 @@ class CollectorForwarder:
             return None, False
         status = response.status_code
         return CollectorError(f"collector returned HTTP {status}"), status in RETRYABLE_STATUS
+
+
+@dataclass
+class AssignmentPipeline:
+    """The sink the Traffical client logs to, and the forwarder behind it.
+
+    Pass ``sink`` as the client's ``assignment_logger``. Logging a row only
+    appends it to the sink's queue.
+    """
+
+    sink: BatchingSink[AssignmentLogEntry]
+    forwarder: CollectorForwarder
+
+    @classmethod
+    def start(cls, settings: Settings, *, on_error: ErrorCallback) -> AssignmentPipeline:
+        """Opens the collector connection and starts the sink's thread.
+
+        Call it from the FastAPI lifespan, so each worker process has its own.
+        """
+        forwarder = CollectorForwarder(
+            settings.collector_url,
+            settings.collector_write_key,
+            anonymous_unit_fields=settings.collector_anonymous_unit_fields,
+            timeout_seconds=settings.collector_timeout_seconds,
+            max_attempts=settings.collector_max_attempts,
+            backoff_seconds=settings.collector_backoff_seconds,
+        )
+        sink = BatchingSink(
+            forwarder,
+            batch_size=settings.sink_batch_size,
+            flush_interval_seconds=settings.sink_flush_interval_seconds,
+            max_queue_size=settings.sink_max_queue_size,
+            on_error=on_error,
+        )
+        return cls(sink=sink, forwarder=forwarder)
+
+    def stats(self) -> dict[str, int]:
+        """The sink's counters for ``/healthz``.
+
+        The sink keeps its own counters. A collector that refuses rows shows
+        up here and not in the Traffical client's diagnostics.
+        """
+        return {
+            "queue_size": self.sink.queue_size,
+            "delivered": self.sink.delivered_count,
+            "failed": self.sink.failed_count,
+            "dropped": self.sink.dropped_count,
+        }
+
+    def close(self, timeout: float) -> None:
+        """Delivers what the sink still holds, within ``timeout`` seconds.
+
+        Close the Traffical client first. A closed client adds no more rows,
+        so this final flush sees the complete queue.
+        """
+        self.sink.close(timeout=timeout)
+        self.forwarder.close()
 
 
 def _utc_now_iso() -> str:

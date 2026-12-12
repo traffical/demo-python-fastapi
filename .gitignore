@@ -12,3 +12,6 @@ __pycache__/
 
 # Claude Code local files
 .claude/
+
+# Working copy of a bundle for the README walkthrough
+live-bundle.json

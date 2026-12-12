@@ -1,9 +1,16 @@
-"""The feed's items and the ranking variants an experiment can choose between."""
+"""The feed's items and the scoring that orders them.
+
+The ranking code holds no weight, half-life or page size of its own. It gets
+them as ``FeedParams``, which the request handler reads from Traffical.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass
+
+from feed_service.parameters import FeedParams
 
 
 @dataclass(frozen=True)
@@ -29,26 +36,25 @@ CATALOGUE: tuple[Item, ...] = (
     Item("item-12", "Twelve months of bread", age_hours=120, likes=2210),
 )
 
-Ranker = Callable[[Sequence[Item]], list[Item]]
 
+def rank(items: Sequence[Item], params: FeedParams) -> list[Item]:
+    """The first ``page_size`` items, best score first.
 
-def by_recency(items: Sequence[Item]) -> list[Item]:
-    return sorted(items, key=lambda item: item.age_hours)
+    An item's score is ``recency_weight * recency + popularity_weight *
+    popularity``. Both parts are between 0 and 1:
 
+    - recency halves every ``recency_half_life_hours`` of age
+    - popularity is the logarithm of the likes, relative to the most liked item
 
-def by_popularity(items: Sequence[Item]) -> list[Item]:
-    return sorted(items, key=lambda item: item.likes, reverse=True)
+    With a recency weight of 1 and a popularity weight of 0 the order is
+    newest first. Items with the same score keep that order.
+    """
+    most_liked = max((item.likes for item in items), default=0)
 
+    def score(item: Item) -> float:
+        recency = math.pow(0.5, item.age_hours / params.recency_half_life_hours)
+        popularity = math.log1p(item.likes) / math.log1p(most_liked) if most_liked else 0.0
+        return params.recency_weight * recency + params.popularity_weight * popularity
 
-RANKERS: dict[str, Ranker] = {
-    "recency": by_recency,
-    "popularity": by_popularity,
-}
-
-DEFAULT_RANKING = "recency"
-DEFAULT_PAGE_SIZE = 10
-MAX_PAGE_SIZE = 50
-
-
-def rank(ranking: str, page_size: int) -> list[Item]:
-    return RANKERS[ranking](CATALOGUE)[:page_size]
+    ranked = sorted(items, key=lambda item: (-score(item), item.age_hours, item.id))
+    return ranked[: params.page_size]
